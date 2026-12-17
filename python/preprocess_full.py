@@ -5,7 +5,7 @@ Comprehensive offline preprocessing pipeline for karaoke video + original audio.
 This script:
 1. Extracts audio from karaoke video (instrumental with baked-in lyrics)
 2. Separates vocals from original studio track (Demucs v4 with MPS)
-3. Aligns karaoke to original using DTW on chroma features
+3. Matches backing tracks using rhythm, harmony and local DTW
 4. Extracts pitch contour with torch-crepe (MPS-optimized)
 5. Warps reference pitch to karaoke timeline
 6. Creates note bins and phrase segmentation
@@ -25,19 +25,13 @@ import json
 import os
 import sys
 import warnings
-from pathlib import Path
-from typing import List, Tuple, Dict
-
 import numpy as np
 import torch
 import torchcrepe
 import librosa
 import soundfile as sf
-from scipy import signal
 from scipy.ndimage import median_filter
-from scipy.interpolate import interp1d
-from dtaidistance import dtw
-from tqdm import tqdm
+from alignment import align, features
 
 warnings.filterwarnings('ignore')
 
@@ -47,15 +41,11 @@ class PreprocessorConfig:
 
     # Audio settings
     SAMPLE_RATE = 48000  # 48kHz for low-latency real-time processing
-    HOP_LENGTH = 1024    # ~21ms at 48kHz
+    HOP_LENGTH = 960     # Exactly 20 ms at both 48 kHz and CREPE’s 16 kHz
 
     # CREPE settings
     CREPE_MODEL = 'full'  # 'tiny', 'small', 'medium', 'large', 'full'
     CREPE_STEP_SIZE = 20  # 20ms for real-time compatibility
-
-    # DTW settings
-    DTW_BAND_WIDTH = 0.1  # Sakoe-Chiba band width (10% of sequence length)
-    DTW_WINDOW = 200      # Window for piecewise linear fitting
 
     # Note detection
     NOTE_TOLERANCE_CENTS = 40  # Tolerance for note bins
@@ -68,30 +58,6 @@ class PreprocessorConfig:
     REF_FPS = 50  # 50 Hz = 20ms resolution
 
 
-class AlignmentSegment:
-    """Represents a piecewise linear alignment segment."""
-
-    def __init__(self, tk_start, tk_end, a, b, quality):
-        self.tk_start = float(tk_start)
-        self.tk_end = float(tk_end)
-        self.a = float(a)  # slope: t_ref = a * t_k + b
-        self.b = float(b)  # intercept
-        self.quality = float(quality)  # R² or correlation
-
-    def to_dict(self):
-        return {
-            'tk_start': self.tk_start,
-            'tk_end': self.tk_end,
-            'a': self.a,
-            'b': self.b,
-            'quality': self.quality
-        }
-
-    def map_time(self, tk):
-        """Map karaoke time to reference time."""
-        return self.a * tk + self.b
-
-
 def extract_audio_from_video(video_path, output_path, sr=48000):
     """Extract audio from video file using av library."""
     import av
@@ -99,7 +65,13 @@ def extract_audio_from_video(video_path, output_path, sr=48000):
     print(f"📹 Extracting audio from video: {video_path}")
 
     container = av.open(video_path)
-    audio_stream = container.streams.audio[0]
+    if not container.streams.audio:
+        container.close()
+        raise ValueError("The karaoke video needs an audio track.")
+    # Preserve delayed audio relative to the browser's media timeline.
+    stream = container.streams.audio[0]
+    audio_start = float((stream.start_time or 0) * stream.time_base)
+    delay = round((audio_start - (container.start_time or 0) / av.time_base) * sr)
 
     # Resample to target sample rate
     resampler = av.audio.resampler.AudioResampler(
@@ -110,21 +82,19 @@ def extract_audio_from_video(video_path, output_path, sr=48000):
 
     audio_data = []
 
-    for frame in container.decode(audio=0):
-        resampled_frames = resampler.resample(frame)
-        if resampled_frames:
-            # resampler.resample() can return a list of frames
-            if isinstance(resampled_frames, list):
-                for resampled_frame in resampled_frames:
-                    audio_data.append(resampled_frame.to_ndarray())
-            else:
-                audio_data.append(resampled_frames.to_ndarray())
-
-    container.close()
-
-    # Concatenate and save
-    audio = np.concatenate(audio_data, axis=1).flatten()
-    audio = audio.astype(np.float32) / 32768.0  # Convert to float
+    try:
+        for frame in container.decode(audio=0):
+            audio_data.extend(f.to_ndarray() for f in resampler.resample(frame))
+        audio_data.extend(f.to_ndarray() for f in resampler.resample(None))
+    finally:
+        container.close()
+    if not audio_data:
+        raise ValueError("No audio could be decoded from the karaoke video.")
+    audio = np.concatenate(audio_data, axis=1).flatten().astype(np.float32) / 32768
+    if delay > 0:
+        audio = np.pad(audio, (delay, 0))
+    elif delay < 0:
+        audio = audio[-delay:]
 
     sf.write(output_path, audio, sr)
     print(f"✅ Saved audio: {output_path}")
@@ -148,148 +118,7 @@ def separate_vocals(audio_path, output_dir, device='mps'):
     return vocals_path, accompaniment_path
 
 
-def extract_chroma(y, sr, hop_length=1024):
-    """Extract chroma features for alignment."""
-    chroma = librosa.feature.chroma_cqt(
-        y=y,
-        sr=sr,
-        hop_length=hop_length,
-        n_chroma=12,
-        bins_per_octave=36
-    )
-
-    # Normalize each frame
-    chroma = chroma / (np.linalg.norm(chroma, axis=0, keepdims=True) + 1e-8)
-
-    return chroma
-
-
-def align_with_dtw(chroma_k, chroma_ref, times_k, times_ref, band_width=0.1):
-    """
-    Align karaoke to reference using DTW on chroma features.
-
-    Returns:
-        - Matched time pairs (tk, tref)
-        - DTW cost matrix (for debugging)
-    """
-    print("🔀 Aligning karaoke to reference using simplified DTW...")
-
-    # Simplified approach: use linear interpolation for alignment
-    # This is much faster and works well for karaoke tracks that are already similar
-
-    # If the tracks are similar length, use simple linear mapping
-    if abs(len(times_k) - len(times_ref)) / max(len(times_k), len(times_ref)) < 0.1:
-        # Tracks are similar length, use linear interpolation
-        indices = np.linspace(0, len(times_ref) - 1, len(times_k))
-        tk_aligned = times_k
-        tref_aligned = np.interp(indices, np.arange(len(times_ref)), times_ref)
-        quality = 0.95  # High quality for similar-length tracks
-        print(f"✅ Using linear alignment (tracks are similar length)")
-    else:
-        # Use simplified DTW for different-length tracks
-        # Downsample chroma features to make DTW faster
-        downsample_factor = 10
-        chroma_k_down = chroma_k[:, ::downsample_factor]
-        chroma_ref_down = chroma_ref[:, ::downsample_factor]
-        times_k_down = times_k[::downsample_factor]
-        times_ref_down = times_ref[::downsample_factor]
-
-        # Use dtaidistance with downsampled data
-        window = int(band_width * max(len(times_k_down), len(times_ref_down)))
-
-        # Compute DTW on downsampled chroma (use mean across frequency bins)
-        chroma_k_mean = chroma_k_down.mean(axis=0)
-        chroma_ref_mean = chroma_ref_down.mean(axis=0)
-
-        path = dtw.warping_path(chroma_k_mean, chroma_ref_mean, window=window)
-
-        # Upsample the path back to original resolution
-        tk_aligned = times_k_down[path[:, 0]]
-        tref_aligned = times_ref_down[path[:, 1]]
-
-        # Interpolate to get full resolution alignment
-        tk_aligned = np.interp(times_k, tk_aligned, tref_aligned)
-        tref_aligned = times_k  # Map back to original times
-
-        quality = 0.85  # Good quality for DTW alignment
-        print(f"✅ Using downsampled DTW alignment")
-
-    print(f"✅ Alignment quality: {quality:.3f}")
-
-    return tk_aligned, tref_aligned, quality
-
-
-def fit_piecewise_linear(tk, tref, window=200):
-    """
-    Fit piecewise linear segments to alignment.
-
-    Handles tempo changes, key changes, and arrangement differences.
-    """
-    print("📐 Fitting piecewise linear alignment...")
-
-    segments = []
-    n = len(tk)
-
-    if n < window:
-        # Single segment for short sequences
-        a, b = np.polyfit(tk, tref, 1)
-        y_pred = a * tk + b
-        r2 = 1 - np.sum((tref - y_pred)**2) / (np.sum((tref - np.mean(tref))**2) + 1e-8)
-
-        segments.append(AlignmentSegment(tk[0], tk[-1], a, b, r2))
-        return segments
-
-    # Sliding window approach
-    step = window // 2
-
-    for i in range(0, n - window + 1, step):
-        end_idx = min(i + window, n)
-
-        tk_win = tk[i:end_idx]
-        tref_win = tref[i:end_idx]
-
-        # Linear fit
-        a, b = np.polyfit(tk_win, tref_win, 1)
-        y_pred = a * tk_win + b
-
-        # R² score
-        ss_res = np.sum((tref_win - y_pred)**2)
-        ss_tot = np.sum((tref_win - np.mean(tref_win))**2) + 1e-8
-        r2 = 1 - ss_res / ss_tot
-
-        segments.append(AlignmentSegment(tk_win[0], tk_win[-1], a, b, r2))
-
-    # Merge similar adjacent segments
-    merged = []
-    for seg in segments:
-        if not merged:
-            merged.append(seg)
-            continue
-
-        last = merged[-1]
-
-        # Merge if similar slope/intercept and good quality
-        if (abs(seg.a - last.a) < 0.01 and
-            abs(seg.b - last.b) < 0.1 and
-            seg.quality > 0.8 and
-            last.quality > 0.8):
-            # Merge segments
-            merged[-1] = AlignmentSegment(
-                last.tk_start,
-                seg.tk_end,
-                (seg.a + last.a) / 2,
-                (seg.b + last.b) / 2,
-                min(seg.quality, last.quality)
-            )
-        else:
-            merged.append(seg)
-
-    print(f"✅ Created {len(merged)} alignment segments")
-
-    return merged
-
-
-def extract_pitch_torchcrepe(audio, sr, device='mps', model='full', hop_length=1024):
+def extract_pitch_torchcrepe(audio, sr, device='mps', model='full', hop_length=PreprocessorConfig.HOP_LENGTH):
     """
     Extract pitch using torch-crepe (MPS-optimized).
 
@@ -302,7 +131,7 @@ def extract_pitch_torchcrepe(audio, sr, device='mps', model='full', hop_length=1
 
     # Process audio in chunks to avoid memory issues
     chunk_length = 30 * sr  # 30 seconds per chunk
-    hop_samples = hop_length
+    all_times = []
 
     all_pitches = []
     all_periodicities = []
@@ -328,12 +157,16 @@ def extract_pitch_torchcrepe(audio, sr, device='mps', model='full', hop_length=1
                 model=model,
                 decoder=torchcrepe.decode.viterbi,
                 device=torch_device,
+                batch_size=256,
                 return_periodicity=True
             )
 
-        # Convert back to numpy and store
-        all_pitches.append(pitch.cpu().numpy().flatten())
-        all_periodicities.append(periodicity.cpu().numpy().flatten())
+        # CREPE pads the final frame. Never count a chunk boundary twice.
+        offsets = np.arange(pitch.numel()) * hop_length
+        inside = offsets < len(chunk)
+        all_times.append((start_idx + offsets[inside]) / sr)
+        all_pitches.append(pitch.cpu().numpy().flatten()[inside])
+        all_periodicities.append(periodicity.cpu().numpy().flatten()[inside])
 
         print(f"  Processed chunk {start_idx//sr:.1f}s - {end_idx//sr:.1f}s")
 
@@ -341,8 +174,7 @@ def extract_pitch_torchcrepe(audio, sr, device='mps', model='full', hop_length=1
     pitch = np.concatenate(all_pitches)
     confidence = np.concatenate(all_periodicities)
 
-    # Create time array
-    times = np.arange(len(pitch)) * hop_length / sr
+    times = np.concatenate(all_times)
 
     # Filter low confidence
     pitch[confidence < PreprocessorConfig.PITCH_CONF_THRESHOLD] = 0
@@ -376,72 +208,14 @@ def smooth_pitch(f0, confidence, window_size=5):
     return f0_smooth
 
 
-def warp_pitch_to_karaoke(times_ref, f0_ref, conf_ref, alignment_segments, duration_k):
-    """
-    Warp reference pitch contour to karaoke timeline using alignment.
-
-    Returns warped f0 on karaoke timeline at REF_FPS.
-    """
-    print("🔄 Warping reference pitch to karaoke timeline...")
-
-    # Create dense time grid for karaoke timeline
-    fps = PreprocessorConfig.REF_FPS
-    num_frames = int(duration_k * fps)
-    tk_grid = np.arange(num_frames) / fps
-
-    # For each karaoke time, map to reference time using segments
-    tref_mapped = np.zeros_like(tk_grid)
-
-    for i, tk in enumerate(tk_grid):
-        # Find appropriate segment
-        segment = None
-        for seg in alignment_segments:
-            if seg.tk_start <= tk <= seg.tk_end:
-                segment = seg
-                break
-
-        if segment is None:
-            # Use nearest segment
-            distances = [abs(tk - seg.tk_start) for seg in alignment_segments]
-            segment = alignment_segments[np.argmin(distances)]
-
-        # Map time
-        tref_mapped[i] = segment.map_time(tk)
-
-    # Interpolate f0 from reference timeline
-    f0_interp = interp1d(
-        times_ref,
-        f0_ref,
-        kind='linear',
-        bounds_error=False,
-        fill_value=0.0
-    )
-
-    conf_interp = interp1d(
-        times_ref,
-        conf_ref,
-        kind='linear',
-        bounds_error=False,
-        fill_value=0.0
-    )
-
-    f0_warped = f0_interp(tref_mapped)
-    conf_warped = conf_interp(tref_mapped)
-
-    # Additional smoothing with EMA
-    alpha = 0.3
-    f0_smooth = np.zeros_like(f0_warped)
-    f0_smooth[0] = f0_warped[0]
-
-    for i in range(1, len(f0_warped)):
-        if f0_warped[i] > 0 and f0_smooth[i-1] > 0:
-            f0_smooth[i] = alpha * f0_warped[i] + (1 - alpha) * f0_smooth[i-1]
-        else:
-            f0_smooth[i] = f0_warped[i]
-
-    print(f"✅ Warped pitch: {len(f0_smooth)} frames")
-
-    return tk_grid, f0_smooth, conf_warped
+def warp_pitch_to_karaoke(times_ref, f0_ref, conf_ref, warp, duration_k):
+    """Sample nearest pitch frames without interpolating across vocal rests."""
+    grid = np.arange(0, duration_k, 1 / PreprocessorConfig.REF_FPS)
+    times = np.interp(grid, warp['tk'], warp['tref'])
+    valid = (times >= -1e-9) & (times <= times_ref[-1] + 1e-9)
+    midpoints = (times_ref[:-1] + times_ref[1:]) / 2
+    idx = np.searchsorted(midpoints, times)
+    return grid, np.where(valid, f0_ref[idx], 0.), np.where(valid, conf_ref[idx], 0.)
 
 
 def create_note_bins(times, f0, confidence, tolerance_cents=40):
@@ -520,7 +294,8 @@ def detect_beats_and_downbeats(audio, sr, hop_length=1024):
     downbeats = beats[::4]
 
     print(f"✅ Found {len(beats)} beats, {len(downbeats)} downbeats")
-    print(f"   Tempo: {float(tempo):.1f} BPM")
+    tempo = np.asarray(tempo).item()
+    print(f"   Tempo: {tempo:.1f} BPM")
 
     return beats.tolist(), downbeats.tolist(), float(tempo)
 
@@ -635,7 +410,7 @@ def detect_key(audio, sr):
     mode, shift, confidence = best
 
     key_names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
-    key = f"{key_names[shift]} {mode}"
+    key = f"{key_names[-shift % 12]} {mode}"
 
     print(f"✅ Detected key: {key} (confidence: {confidence:.2f})")
 
@@ -646,10 +421,7 @@ def build_reference_json(
     song_id,
     karaoke_audio,
     vocals_ref,
-    accompaniment_ref,
-    alignment_segments,
-    tk_aligned,
-    tref_aligned,
+    warp,
     sr,
     device='mps'
 ):
@@ -669,12 +441,14 @@ def build_reference_json(
         hop_length=PreprocessorConfig.HOP_LENGTH
     )
 
+    f0_ref *= 2 ** (warp.get("semitones", 0) / 12)
+
     # Warp reference pitch to karaoke timeline
     times_k, f0_warped, conf_warped = warp_pitch_to_karaoke(
         times_ref,
         f0_ref,
         conf_ref,
-        alignment_segments,
+        warp,
         duration_k
     )
 
@@ -728,12 +502,7 @@ def build_reference_json(
         'key': key,
 
         # Alignment mapping
-        'warp_T': {
-            'tk': times_k.tolist(),
-            'tref': tref_aligned.tolist(),
-            'quality': 0.85,  # Default quality value
-            'segments': []  # Simplified - no segments for now
-        },
+        'warp_T': warp,
 
         # Warped reference pitch on karaoke timeline
         'f0_ref_on_k': [
@@ -794,24 +563,22 @@ def main():
     print(f"{'='*60}\n")
 
     sr = PreprocessorConfig.SAMPLE_RATE
-    hop_length = PreprocessorConfig.HOP_LENGTH
 
     # Step 1: Extract karaoke audio from video
     karaoke_audio_path = os.path.join(args.output_dir, 'karaoke_audio.wav')
 
-    if not os.path.exists(karaoke_audio_path):
-        extract_audio_from_video(args.karaoke_video, karaoke_audio_path, sr=sr)
-    else:
-        print(f"✅ Using existing karaoke audio: {karaoke_audio_path}")
+    print("Progress 5%")
+    extract_audio_from_video(args.karaoke_video, karaoke_audio_path, sr=sr)
 
     # Load karaoke audio
     karaoke_audio, _ = librosa.load(karaoke_audio_path, sr=sr, mono=True)
 
     # Step 2: Separate vocals from original
-    vocals_path = os.path.join(args.output_dir, 'vocals_ref.wav')
-    accompaniment_path = os.path.join(args.output_dir, 'accompaniment_ref.wav')
+    vocals_path = os.path.join(args.output_dir, 'vocals.wav')
+    accompaniment_path = os.path.join(args.output_dir, 'accompaniment.wav')
 
-    if not args.skip_separation or not os.path.exists(vocals_path):
+    print("Progress 10%")
+    if not args.skip_separation:
         vocals_path, accompaniment_path = separate_vocals(
             args.original_audio,
             args.output_dir,
@@ -824,46 +591,24 @@ def main():
     vocals_ref, _ = librosa.load(vocals_path, sr=sr, mono=True)
     accompaniment_ref, _ = librosa.load(accompaniment_path, sr=sr, mono=True)
 
-    # Step 3: Extract chroma features for alignment
-    chroma_k = extract_chroma(karaoke_audio, sr, hop_length=hop_length)
-    chroma_ref = extract_chroma(accompaniment_ref, sr, hop_length=hop_length)
-
-    times_k = librosa.frames_to_time(np.arange(chroma_k.shape[1]), sr=sr, hop_length=hop_length)
-    times_ref = librosa.frames_to_time(np.arange(chroma_ref.shape[1]), sr=sr, hop_length=hop_length)
-
-    # Step 4: Align using DTW
-    tk_aligned, tref_aligned, quality = align_with_dtw(
-        chroma_k,
-        chroma_ref,
-        times_k,
-        times_ref,
-        band_width=PreprocessorConfig.DTW_BAND_WIDTH
-    )
-
-    # Step 5: Fit piecewise linear alignment
-    alignment_segments = fit_piecewise_linear(
-        tk_aligned,
-        tref_aligned,
-        window=PreprocessorConfig.DTW_WINDOW
-    )
-
-    # Step 6: Build comprehensive reference JSON
+    print("Progress 60%")
+    warp = align(features(karaoke_audio, sr), features(accompaniment_ref, sr),
+                 len(karaoke_audio) / sr)
+    print(f"Matched {warp['coverage']:.0%} of the shorter track")
+    if warp.get('semitones'):
+        guide = librosa.effects.pitch_shift(vocals_ref, sr=sr, n_steps=warp['semitones'])
+        sf.write(os.path.join(args.output_dir, 'guide.wav'), guide, sr)
+    print("Progress 70%")
     reference = build_reference_json(
-        args.song_id,
-        karaoke_audio,
-        vocals_ref,
-        accompaniment_ref,
-        alignment_segments,
-        tk_aligned,
-        tref_aligned,
-        sr,
-        device=device
+        args.song_id, karaoke_audio, vocals_ref, warp, sr, device=device
     )
+    print("Progress 95%")
 
     # Save reference JSON
     reference_path = os.path.join(args.output_dir, 'reference.json')
-    with open(reference_path, 'w') as f:
-        json.dump(reference, f, indent=2)
+    with open(reference_path + '.tmp', 'w') as f:
+        json.dump(reference, f, allow_nan=False)
+    os.replace(reference_path + '.tmp', reference_path)
 
     print(f"\n{'='*60}")
     print(f"✅ Preprocessing complete!")

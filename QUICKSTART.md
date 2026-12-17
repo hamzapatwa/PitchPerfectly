@@ -4,7 +4,7 @@
 
 1. Install dependencies
 2. Add a song (karaoke video + original audio)
-3. Wait for preprocessing (~90s)
+3. Follow processing progress in the library
 4. Sing and get scored!
 
 ---
@@ -39,6 +39,7 @@ npm install
 ```bash
 cd ../frontend
 npm install
+npm run build
 ```
 
 ### 4. Install Python Dependencies
@@ -107,9 +108,11 @@ Open your browser to: **http://localhost:8080**
 
 #### Start the Server
 
+Run from the repository root.
+
 ```bash
-cd backend
-node server.js
+npm --prefix frontend run build
+npm --prefix backend start
 ```
 
 **Expected output**:
@@ -129,15 +132,23 @@ Open your browser to: **http://localhost:8080**
 
 ## Adding Your First Song
 
+### From the library
+
+1. Choose **Add song**. Enter a title and choose a karaoke video with audible backing (MP4 or WebM) and a studio recording with vocals (MP3 or WAV).
+2. Leave both files untrimmed and choose **Upload and sync**. Wait for the job to finish.
+3. Open the new song. Use **Preview without mic**, **Play guide** and **Play** to check a verse and the last chorus.
+4. Start a session when ready to score. For songs marked **Legacy sync**, add the source files as a new pair to use automatic alignment.
+
+See the [revamp plan](REVAMP.md) for known limitations and test commands.
 
 ### Option 2: Via Command Line
 
 ```bash
-**# Upload
+# Upload
 curl -X POST http://localhost:8080/songs/upload \
   -F "song_name=My Favorite Song" \
   -F "karaoke_video=@/path/to/karaoke.mp4" \
-  -F "original_audio=@/path/to/original.wav"**
+  -F "original_audio=@/path/to/original.wav"
 
 # Response: {"song_id": "abc-123", "status": "processing"}
 

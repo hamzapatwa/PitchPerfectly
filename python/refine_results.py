@@ -64,10 +64,10 @@ def align_phrase_dtw(ref_pitch: np.ndarray, singer_pitch: np.ndarray) -> Tuple[f
     normalized_cost = distance / max(len(ref_voiced), len(singer_voiced))
 
     # Get alignment path
-    path = dtw.warping_path(ref_voiced, singer_voiced)
+    path = np.asarray(dtw.warping_path(ref_voiced, singer_voiced))
 
-    ref_indices = path[:, 0]
-    singer_indices = path[:, 1]
+    ref_indices = np.flatnonzero(ref_pitch > 0)[path[:, 0]]
+    singer_indices = np.flatnonzero(singer_pitch > 0)[path[:, 1]]
 
     return normalized_cost, ref_indices, singer_indices
 
@@ -178,7 +178,7 @@ def refine_results(reference: Dict, performance: Dict) -> Dict:
 
     # Extract performance data
     perf_times = np.array(performance.get('timestamps', []))
-    perf_pitch = np.array(performance.get('pitch', []))
+    perf_pitch = np.array(performance.get('frequencies', performance.get('pitch', [])))
 
     # Refine each phrase
     refined_phrases = []

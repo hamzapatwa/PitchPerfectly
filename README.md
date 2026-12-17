@@ -1,6 +1,8 @@
 # 🎮 PitchPerfectly Karaoke Arcade 🎤
 
-> **Professional-grade karaoke with real-time vocal analysis, video playback, and retro arcade vibes**
+[Revamp plan, verification and known limitations](REVAMP.md)
+
+**New uploads** — Open **Library → Add song** and select both recordings. Leave any count-in intact. When processing finishes, select the song and choose **Preview without mic → Play guide** to check the timing. Existing entries keep their previous alignment.
 
 A local, offline karaoke web application that combines YouTube-style karaoke videos with studio-quality vocal scoring. Upload any song pair, perform with live feedback, and compete on local leaderboards—all running entirely on your machine.
 
@@ -92,6 +94,7 @@ npm install
 # 2. Frontend setup
 cd ../frontend
 npm install
+npm run build
 
 # 3. Python environment
 cd ../python
@@ -142,7 +145,7 @@ graph TB
         P1[Spawn Python<br/>preprocess_full.py<br/><b>child_process.spawn</b>]:::backend
         P2[Extract Audio<br/>from Video<br/><b>PyAV + FFmpeg</b>]:::python
         P3[Demucs v4<br/>Vocal Separation<br/><b>PyTorch + Demucs</b><br/><b>htdemucs_ft model</b>]:::python
-        P4[DTW Alignment<br/>Chroma Features<br/><b>librosa + dtaidistance</b>]:::python
+        P4[Music alignment<br/>Chroma and attacks<br/><b>alignment.py</b>]:::python
         P5[torch-crepe<br/>Pitch Extraction<br/><b>CREPE full model</b><br/><b>PyTorch</b>]:::python
         P6[Generate<br/>reference.json<br/><b>NumPy + SciPy</b><br/><b>JSON schema v2.0</b>]:::python
         P7[Update DB<br/>status: complete<br/><b>SQLite3</b>]:::storage
@@ -259,7 +262,7 @@ graph TB
 2. **⚡ Preprocessing** (90-180 seconds):
    - Extract audio from video using FFmpeg
    - Separate vocals from original using Demucs v4
-   - Align karaoke and reference timelines with DTW
+   - Estimate the offset and use local DTW for changing tempo
    - Extract pitch contour using torch-crepe
    - Generate comprehensive reference.json
 3. **🎵 Performance**:
@@ -464,10 +467,9 @@ Configure in `python/preprocess_full.py`:
 ```python
 class PreprocessorConfig:
     SAMPLE_RATE = 48000              # Audio sample rate (Hz)
-    HOP_LENGTH = 1024                # ~21ms frame size at 48kHz
+    HOP_LENGTH = 960                 # 20ms frame size at 48kHz
     CREPE_MODEL = 'full'             # Pitch model (tiny/small/medium/large/full)
     CREPE_STEP_SIZE = 20             # 20ms step size
-    DTW_BAND_WIDTH = 0.1             # Sakoe-Chiba band (10% of sequence)
     NOTE_TOLERANCE_CENTS = 40        # Note binning tolerance
     MIN_NOTE_DURATION = 0.2          # Minimum note duration (seconds)
     PITCH_CONF_THRESHOLD = 0.3       # Minimum pitch confidence
@@ -532,15 +534,9 @@ ffmpeg -i input.webm -c:v libx264 -preset fast output.mp4
 # 4. Check CPU usage (Activity Monitor / Task Manager)
 ```
 
-#### ❌ "Alignment quality low" (<0.7)
+#### Weak musical match
 
-**Symptoms**: reference.json shows `warp_T.quality < 0.7`
-
-**Solutions**:
-- Verify karaoke and original are **same song/key**
-- Check if tempo is significantly different
-- Try increasing DTW band width to 0.2 in `PreprocessorConfig`
-- Listen to `vocals.wav` to verify separation quality
+Use the same arrangement for both recordings. Check for a missing verse, a live version, a large key change or a backing track with little harmony. Different intro lengths are fine. A match quality value describes similarity and varies by method. Preview the first and last chorus to check timing.
 
 #### ❌ "Microphone access denied"
 
@@ -582,12 +578,12 @@ ffmpeg -i input.webm -c:v libx264 -preset fast output.mp4
 2. **Original Audio**:
    - Studio version (not live recordings)
    - WAV format preferred (MP3 320kbps acceptable)
-   - **Must be same key and tempo as karaoke video**
-   - Verify sync by playing side-by-side before upload
+   - Prefer the same key and tempo
+   - Check sync with the guide after processing
 
 3. **Verification Checklist**:
    - [ ] Both files play correctly
-   - [ ] Same song, same key, same tempo
+   - [ ] Same song and arrangement
    - [ ] Karaoke video has visible lyrics
    - [ ] Original audio is clear (no distortion)
    - [ ] Sufficient disk space (1GB+ free)
@@ -659,29 +655,27 @@ ffmpeg -i input.webm -c:v libx264 -preset fast output.mp4
   "version": "2.0",
   "song_id": "uuid",
   "duration": 180.5,
+  "fps": 50,
   "warp_T": {
+    "method": "correlation-v1",
+    "tk": [0, 180.5],
+    "tref": [-0.5, 180],
     "segments": [
-      {"t_k_start": 0, "t_k_end": 10, "a": 1.02, "b": -0.5, "quality": 0.95}
+      {"tk_start": 0, "tk_end": 180.5, "a": 1, "b": -0.5, "quality": 0.92}
     ],
     "quality": 0.92
   },
   "f0_ref_on_k": [
-    {"t_k": 0.0, "f0": 440.0, "conf": 0.95},
-    {"t_k": 0.02, "f0": 442.0, "conf": 0.97}
+    {"t": 0.5, "f0": 440.0, "conf": 0.95},
+    {"t": 0.52, "f0": 442.0, "conf": 0.97}
   ],
-  "note_bins": [
-    {"t_k_start": 0.0, "t_k_end": 1.5, "f0_median": 440.0, "note_name": "A4"}
-  ],
-  "beats": [0.5, 1.0, 1.5, 2.0],
-  "downbeats": [0.5, 2.5, 4.5],
-  "phrases": [
-    {"t_k_start": 0.0, "t_k_end": 10.0, "phrase_id": 0}
-  ],
-  "loudness_profile": [
-    {"t_k": 0.0, "loudness_db": -20.0}
-  ],
+  "note_bins": [],
+  "beats_k": [0.5, 1.0, 1.5, 2.0],
+  "downbeats_k": [0.5, 2.5, 4.5],
+  "phrases_k": [{"start": 0.0, "end": 10.0, "id": 1}],
+  "loudness_ref": [{"t": 0.0, "LUFS": -20.0}],
   "key": "C major",
-  "tempo_bpm": 120.0
+  "tempo": 120.0
 }
 ```
 

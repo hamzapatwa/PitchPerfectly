@@ -1,3 +1,4 @@
+import { syncGuide } from '../timing.js';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 
 /**
@@ -13,7 +14,6 @@ const VideoKaraokePlayer = ({
   apiBase,
   onTimeUpdate,
   onStartSession,
-  onSessionComplete,
   isSessionActive,
   onSessionToggle
 }) => {
@@ -23,26 +23,13 @@ const VideoKaraokePlayer = ({
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(0.7);
   const [videoReady, setVideoReady] = useState(false);
-  const frameCallbackId = useRef(null);
-  const isSessionActiveRef = useRef(isSessionActive);
+  const [starting, setStarting] = useState(false);
   const audioRef = useRef(null);
   const [vocalsEnabled, setVocalsEnabled] = useState(false);
+  const [guideError, setGuideError] = useState('');
+  const [mediaError, setMediaError] = useState('');
   const [videoOffset, setVideoOffset] = useState(0);
-  const videoOffsetRef = useRef(0);
-
-  // Update refs when props change
-  useEffect(() => {
-    videoOffsetRef.current = videoOffset;
-    isSessionActiveRef.current = isSessionActive;
-
-    // Sync audio immediately if playing
-    if (vocalsEnabled && audioRef.current && videoRef.current && videoOffset !== 0) {
-      const targetTime = videoRef.current.currentTime + videoOffset;
-      if (targetTime >= 0 && targetTime < audioRef.current.duration) {
-        audioRef.current.currentTime = targetTime;
-      }
-    }
-  }, [videoOffset, isSessionActive, vocalsEnabled]);
+  const warp = songData?.reference_data?.warp_T;
 
   // Video source URL
   const videoSrc = songData?.karaoke_video
@@ -54,153 +41,69 @@ const VideoKaraokePlayer = ({
     ? `${apiBase}${songData.reference_vocals.startsWith('/') ? '' : '/'}${songData.reference_vocals}`
     : null;
 
-  /**
-   * Frame-accurate time update using requestVideoFrameCallback
-   * This provides better timing precision than timeupdate events
-   */
-  const updateVideoTime = useCallback((now, metadata) => {
-    if (!videoRef.current) return;
-
-    const video = videoRef.current;
-    const time = metadata ? metadata.mediaTime : video.currentTime;
-    const effectiveTime = Math.max(0, time + videoOffsetRef.current);
-
-    setCurrentTime(time);
-
-    // Notify parent component (LiveHUD) of time update
-    if (onTimeUpdate) {
-      onTimeUpdate(effectiveTime);
-    }
-
-    // Keep vocals in sync (check drift every ~5 frames to reduce overhead)
-    if (vocalsEnabled && audioRef.current && !audioRef.current.paused && Math.random() < 0.2) {
-      const audioTime = audioRef.current.currentTime;
-      if (Math.abs(audioTime - effectiveTime) > 0.1) {
-        audioRef.current.currentTime = effectiveTime;
-      }
-    }
-
-    // Schedule next frame update
-    if (!video.paused && !video.ended && video.requestVideoFrameCallback) {
-      frameCallbackId.current = video.requestVideoFrameCallback(updateVideoTime);
-    }
-  }, [onTimeUpdate, vocalsEnabled]);
-
-  /**
-   * Fallback time update using timeupdate event
-   * Used when requestVideoFrameCallback is not available or as backup
-   */
-  const handleTimeUpdate = useCallback(() => {
-    if (!videoRef.current) return;
-
-    const video = videoRef.current;
-    const effectiveTime = Math.max(0, video.currentTime + videoOffsetRef.current);
-
-    setCurrentTime(video.currentTime);
-
-    if (onTimeUpdate) {
-      onTimeUpdate(effectiveTime);
-    }
-  }, [onTimeUpdate]);
-
-  /**
-   * Initialize video frame callback when video is ready
-   */
+  // Exactly one callback chain, including when switching the guide or seeking.
   useEffect(() => {
     const video = videoRef.current;
+    const audio = audioRef.current;
     if (!video) return;
-
-    const handleLoadedMetadata = () => {
-      setDuration(video.duration);
-      setVideoReady(true);
-      console.log('Video ready:', video.duration, 'seconds');
-
-      // Explicitly enable audio tracks for Safari/Firefox
-      if (video.audioTracks && video.audioTracks.length > 0) {
-        console.log(`Found ${video.audioTracks.length} audio tracks`);
-        // Enable the first audio track explicitly
-        for (let i = 0; i < video.audioTracks.length; i++) {
-          video.audioTracks[i].enabled = (i === 0);
+    let frame;
+    let disposed = false;
+    const update = () => {
+      const time = video.currentTime;
+      setCurrentTime(time);
+      onTimeUpdate(time + videoOffset);
+      if (!audio) return;
+      const playing = vocalsEnabled && !video.paused && !video.seeking && video.readyState >= 2;
+      syncGuide(audio, warp, time + videoOffset, playing)?.catch(error => {
+        if (!disposed && error.name !== 'AbortError') {
+          setVocalsEnabled(false);
+          setGuideError('Guide vocals could not play. Try enabling them again.');
         }
-        console.log('Audio track 0 enabled');
-      }
-
-      // Ensure video is not muted
-      if (video.muted) {
-        console.warn('Video was muted on load, unmuting...');
-        video.muted = false;
-      }
-
-      // Set initial volume
-      video.volume = volume;
-      console.log('Video volume set to:', volume);
+      });
     };
-
-    const handlePlay = () => {
+    const tick = () => {
+      update();
+      if (!video.paused && !video.ended) {
+        frame = video.requestVideoFrameCallback?.(tick) ?? requestAnimationFrame(tick);
+      }
+    };
+    const cancel = () => {
+      if (frame == null) return;
+      if (video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frame);
+      else cancelAnimationFrame(frame);
+      frame = null;
+    };
+    const start = () => {
+      cancel();
       setIsPlaying(true);
-
-      // Start frame callback loop if supported, otherwise use timeupdate
-      if (video.requestVideoFrameCallback) {
-        frameCallbackId.current = video.requestVideoFrameCallback(updateVideoTime);
-      }
-
-      // Sync vocals playback
-      if (vocalsEnabled && audioRef.current) {
-        const startParams = video.currentTime + videoOffsetRef.current;
-        audioRef.current.currentTime = Math.max(0, startParams);
-        audioRef.current.play().catch(() => {});
-      }
+      tick();
     };
-
-    const handlePause = () => {
+    const stop = () => {
+      cancel();
       setIsPlaying(false);
-
-      // Cancel frame callback
-      if (frameCallbackId.current !== null && video.cancelVideoFrameCallback) {
-        video.cancelVideoFrameCallback(frameCallbackId.current);
-        frameCallbackId.current = null;
-      }
-
-      // Pause vocals
-      if (audioRef.current && !audioRef.current.paused) {
-        audioRef.current.pause();
-      }
+      audio?.pause();
     };
-
-    const handleEnded = () => {
-      setIsPlaying(false);
-
-      // End session when video ends
-      if (isSessionActiveRef.current && onSessionToggle) {
-        onSessionToggle(false);
-      }
-
-      // Stop vocals
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current.currentTime = 0;
-      }
-    };
-
-    video.addEventListener('loadedmetadata', handleLoadedMetadata);
-    video.addEventListener('play', handlePlay);
-    video.addEventListener('pause', handlePause);
-    video.addEventListener('ended', handleEnded);
-    video.addEventListener('timeupdate', handleTimeUpdate); // Fallback for time updates
-
+    video.addEventListener('playing', start);
+    video.addEventListener('pause', stop);
+    video.addEventListener('waiting', stop);
+    // Browsers can suspend frame callbacks in a hidden or occluded tab.
+    video.addEventListener('timeupdate', update);
+    video.addEventListener('seeked', update);
+    audio?.addEventListener('loadedmetadata', update);
+    if (!video.paused) start();
+    else update();
     return () => {
-      video.removeEventListener('loadedmetadata', handleLoadedMetadata);
-      video.removeEventListener('play', handlePlay);
-      video.removeEventListener('pause', handlePause);
-      video.removeEventListener('ended', handleEnded);
-      video.removeEventListener('timeupdate', handleTimeUpdate);
-
-      // Cancel frame callback on cleanup
-      if (frameCallbackId.current !== null && video.cancelVideoFrameCallback) {
-        video.cancelVideoFrameCallback(frameCallbackId.current);
-      }
+      disposed = true;
+      cancel();
+      video.removeEventListener('playing', start);
+      video.removeEventListener('pause', stop);
+      video.removeEventListener('waiting', stop);
+      video.removeEventListener('timeupdate', update);
+      video.removeEventListener('seeked', update);
+      audio?.removeEventListener('loadedmetadata', update);
+      audio?.pause();
     };
-  }, [updateVideoTime, handleTimeUpdate, isSessionActive, onSessionToggle, vocalsEnabled]);
+  }, [onTimeUpdate, vocalsEnabled, videoOffset, warp]);
 
   /**
    * Set video volume
@@ -239,41 +142,17 @@ const VideoKaraokePlayer = ({
   }, []);
 
   /**
-   * Seek to position
-   */
-  const handleSeek = useCallback((e) => {
-    const video = videoRef.current;
-    if (!video) return;
-
-    const rect = e.currentTarget.getBoundingClientRect();
-    const percentage = (e.clientX - rect.left) / rect.width;
-    const time = percentage * duration;
-    const effectiveTime = Math.max(0, time + videoOffsetRef.current);
-
-    video.currentTime = time;
-    setCurrentTime(time);
-
-    if (onTimeUpdate) {
-      onTimeUpdate(effectiveTime);
-    }
-
-    // Keep vocals in sync
-    if (audioRef.current) {
-      audioRef.current.currentTime = effectiveTime;
-      if (vocalsEnabled && !video.paused) {
-        audioRef.current.play().catch(() => {});
-      }
-    }
-  }, [duration, onTimeUpdate, vocalsEnabled]);
-
-  /**
    * Start/Stop session
    */
   const handleSessionToggle = async () => {
-    if (!isSessionActiveRef.current) {
+    if (!isSessionActive) {
       // Start session
-      if (onStartSession) {
-        await onStartSession();
+      if (starting) return;
+      setStarting(true);
+      try {
+        if (await onStartSession?.() === false) return;
+      } finally {
+        setStarting(false);
       }
 
       if (onSessionToggle) {
@@ -338,6 +217,19 @@ const VideoKaraokePlayer = ({
       <div className="video-container">
         <video
           ref={videoRef}
+          onError={e => {
+            setVideoReady(false);
+            audioRef.current?.pause();
+            if (isSessionActive) onSessionToggle(false);
+            setMediaError(e.currentTarget.error?.code === 2
+              ? 'The video stopped loading. Check the connection and reopen the song.'
+              : 'This browser could not play the video. Try an MP4 encoded with H.264 and AAC.');
+          }}
+          onLoadedMetadata={e => {
+            setDuration(e.currentTarget.duration);
+            setVideoReady(true);
+          }}
+          onEnded={() => isSessionActive && onSessionToggle(false)}
           className="karaoke-video"
           src={videoSrc}
           crossOrigin="anonymous"
@@ -365,15 +257,9 @@ const VideoKaraokePlayer = ({
         <div className="progress-section">
           <span className="time-display">{formatTime(currentTime)}</span>
 
-          <div
-            className="progress-bar"
-            onClick={handleSeek}
-          >
-            <div
-              className="progress-fill"
-              style={{ width: `${(currentTime / duration) * 100}%` }}
-            />
-          </div>
+          <input type="range" aria-label="Song position" min="0" max={duration}
+            step="0.01" value={currentTime} style={{ flex: 1, minWidth: 0 }}
+            onChange={e => { videoRef.current.currentTime = Number(e.target.value); }} />
 
           <span className="time-display">{formatTime(duration)}</span>
         </div>
@@ -391,7 +277,7 @@ const VideoKaraokePlayer = ({
           <button
             className={`control-btn ${isSessionActive ? 'active' : ''}`}
             onClick={handleSessionToggle}
-            disabled={!videoReady}
+            disabled={!videoReady || starting}
           >
             {isSessionActive ? '⏹️ STOP SESSION' : '🎤 START SESSION'}
           </button>
@@ -400,6 +286,7 @@ const VideoKaraokePlayer = ({
             <span className="volume-icon">🔊</span>
             <input
               type="range"
+              aria-label="Volume"
               min="0"
               max="1"
               step="0.01"
@@ -414,6 +301,7 @@ const VideoKaraokePlayer = ({
             <span className="sync-label">{videoOffset > 0 ? '+' : ''}{videoOffset.toFixed(2)}s</span>
             <input
               type="range"
+              aria-label="Fine tune sync in seconds"
               min="-3"
               max="3"
               step="0.05"
@@ -427,28 +315,26 @@ const VideoKaraokePlayer = ({
             <button
               className={`control-btn ${vocalsEnabled ? 'active' : ''}`}
               onClick={() => {
-                const next = !vocalsEnabled;
-                setVocalsEnabled(next);
-                if (audioRef.current) {
-                  audioRef.current.currentTime = Math.max(0, (videoRef.current?.currentTime || 0) + videoOffsetRef.current);
-                  if (next && !videoRef.current?.paused) {
-                    audioRef.current.play().catch(() => {});
-                  } else {
-                    audioRef.current.pause();
-                  }
-                }
+                setGuideError('');
+                setVocalsEnabled(enabled => !enabled);
               }}
               disabled={!videoReady}
             >
-              {vocalsEnabled ? '🔇 MUTE REF' : '🔈 PLAY REF'}
+              {vocalsEnabled ? 'Mute guide' : 'Play guide'}
             </button>
           )}
         </div>
 
+        {mediaError && <p role="alert">{mediaError}</p>}
+        {guideError && <p role="alert">{guideError}</p>}
         {/* Song Info */}
         <div className="song-info">
           <h3>{songData.name || songData.song_name || songData.title || 'Untitled Song'}</h3>
           <div className="song-metadata">
+            {warp?.method && <span className="metadata-item">
+              Auto sync · {warp.tref[0].toFixed(2)}s at start
+              {warp.semitones ? ` · ${warp.semitones} semitones` : ''}
+            </span>}
             {songData.reference_data?.tempo && (
               <span className="metadata-item">
                 ♩ {Math.round(songData.reference_data.tempo)} BPM

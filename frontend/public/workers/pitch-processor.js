@@ -26,9 +26,7 @@ class PitchProcessor extends AudioWorkletProcessor {
     this.energySmoothing = 0.3;
     this.smoothedEnergy = 0;
 
-    // Frame counter for throttling messages
-    this.frameCount = 0;
-    this.sendInterval = 4;  // Send every 4 frames (~20ms at 48kHz)
+    this.yinBuffer = new Float32Array(this.bufferSize / 2);
   }
 
   /**
@@ -40,7 +38,7 @@ class PitchProcessor extends AudioWorkletProcessor {
     const halfBufferSize = Math.floor(bufferSize / 2);
 
     // Calculate autocorrelation difference function
-    const yinBuffer = new Float32Array(halfBufferSize);
+    const yinBuffer = this.yinBuffer;
 
     // Difference function
     for (let tau = 0; tau < halfBufferSize; tau++) {
@@ -58,7 +56,7 @@ class PitchProcessor extends AudioWorkletProcessor {
 
     for (let tau = 1; tau < halfBufferSize; tau++) {
       runningSum += yinBuffer[tau];
-      yinBuffer[tau] *= tau / runningSum;
+      yinBuffer[tau] = runningSum ? yinBuffer[tau] * tau / runningSum : 1;
     }
 
     // Find absolute threshold
@@ -154,32 +152,27 @@ class PitchProcessor extends AudioWorkletProcessor {
       // Process when buffer is full
       if (this.bufferIndex >= this.bufferSize) {
         this.bufferIndex = 0;
-        this.frameCount++;
+        // Calculate pitch
+        const pitchResult = this.estimatePitch(this.buffer, sampleRate);
 
-        // Throttle output messages
-        if (this.frameCount % this.sendInterval === 0) {
-          // Calculate pitch
-          const pitchResult = this.estimatePitch(this.buffer, sampleRate);
+        // Calculate energy
+        const rms = this.calculateRMS(this.buffer);
+        this.smoothedEnergy = this.energySmoothing * rms +
+                             (1 - this.energySmoothing) * this.smoothedEnergy;
 
-          // Calculate energy
-          const rms = this.calculateRMS(this.buffer);
-          this.smoothedEnergy = this.energySmoothing * rms +
-                               (1 - this.energySmoothing) * this.smoothedEnergy;
+        // Calculate spectral centroid
+        const centroid = this.calculateSpectralCentroid(this.buffer, sampleRate);
 
-          // Calculate spectral centroid
-          const centroid = this.calculateSpectralCentroid(this.buffer, sampleRate);
-
-          // Send data to main thread
-          this.port.postMessage({
-            type: 'audio-data',
-            frequency: pitchResult.frequency,
-            confidence: pitchResult.confidence,
-            energy: this.smoothedEnergy,
-            rms: rms,
-            centroid: centroid,
-            timestamp: currentTime
-          });
-        }
+        // Send data to main thread
+        this.port.postMessage({
+          type: 'audio-data',
+          frequency: pitchResult.frequency,
+          confidence: pitchResult.confidence,
+          energy: this.smoothedEnergy,
+          rms: rms,
+          centroid: centroid,
+          timestamp: currentTime
+        });
       }
     }
 

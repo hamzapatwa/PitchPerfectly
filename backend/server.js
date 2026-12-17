@@ -7,7 +7,7 @@ import sqlite3 from 'sqlite3';
 import { spawn } from 'child_process';
 import fs from 'fs/promises';
 import { v4 as uuidv4 } from 'uuid';
-import { createReadStream } from 'fs';
+import { createInterface } from 'node:readline';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -65,77 +65,28 @@ app.use(express.static(path.join(__dirname, '../frontend/dist'), {
   }
 }));
 
-// Configure multer for video/audio uploads
-const storage = multer.diskStorage({
-  destination: async (req, file, cb) => {
-    // Generate songId once and reuse it across all files
-    if (!req.songId) {
-      req.songId = req.body.song_id || uuidv4();
-      const songDir = path.join(__dirname, '../songs', req.songId);
-      try {
-        await fs.mkdir(songDir, { recursive: true });
-        req.songDir = songDir;
-      } catch (error) {
-        cb(error);
-        return;
-      }
+const songsDir = path.join(__dirname, '../songs');
+await fs.mkdir(songsDir, { recursive: true });
+
+const mediaTypes = {
+  karaoke_video: { stem: 'karaoke', extensions: ['.mp4', '.webm'] },
+  original_audio: { stem: 'original_audio', extensions: ['.mp3', '.wav'] }
+};
+const uploadPair = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, req.songDir),
+    filename: (req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      cb(null, mediaTypes[file.fieldname].stem + ext);
     }
-    cb(null, req.songDir);
-  },
-  filename: (req, file, cb) => {
-    // Determine file type
-    const fieldname = file.fieldname;
-    let filename = '';
-
-    if (fieldname === 'karaoke_video') {
-      // Preserve original extension for video files
-      const ext = path.extname(file.originalname) || '.mp4';
-      filename = `karaoke${ext}`;
-    } else if (fieldname === 'original_audio') {
-      // Preserve original extension for audio files
-      const ext = path.extname(file.originalname) || '.wav';
-      filename = `original_audio${ext}`;
-    } else {
-      // For upload.any(), use original filename
-      filename = file.originalname;
-    }
-
-    console.log(`Saving file: ${file.originalname} -> ${filename} (field: ${fieldname})`);
-    cb(null, filename);
-  }
-});
-
-const upload = multer({
-  storage,
-  limits: {
-    fileSize: 500 * 1024 * 1024  // 500MB limit for videos
-  },
+  }),
+  limits: { files: 2, fileSize: 500 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    console.log(`File filter: ${file.fieldname} - ${file.originalname} - ${file.mimetype}`);
-
-    // Accept video and audio files
-    const allowedMimes = [
-      'video/mp4',
-      'video/webm',
-      'audio/wav',
-      'audio/mpeg',
-      'audio/mp3',
-      'application/octet-stream' // For WAV files that might be detected as binary
-    ];
-
-    // Also check file extension as fallback
-    const allowedExtensions = ['.mp4', '.webm', '.wav', '.mp3'];
-    const fileExtension = path.extname(file.originalname).toLowerCase();
-
-    if (allowedMimes.includes(file.mimetype) || allowedExtensions.includes(fileExtension)) {
-      console.log(`File accepted: ${file.fieldname}`);
-      cb(null, true);
-    } else {
-      console.log(`File rejected: ${file.fieldname} - ${file.mimetype} (${fileExtension})`);
-      cb(new Error(`Invalid file type: ${file.mimetype} (extension: ${fileExtension})`));
-    }
+    const type = mediaTypes[file.fieldname];
+    const valid = type?.extensions?.includes(path.extname(file.originalname).toLowerCase());
+    cb(valid ? null : new Error('Use an MP4 or WebM video and an MP3 or WAV recording.'), valid);
   }
-});
+}).fields(Object.keys(mediaTypes).map(name => ({ name, maxCount: 1 })));
 
 /**
  * Derive a reasonable song name from request body or uploaded filenames.
@@ -154,7 +105,7 @@ function deriveSongName(req) {
     return directName.trim();
   }
 
-  const files = Array.isArray(req.files) ? req.files : [];
+  const files = Object.values(req.files).flat();
   const preferredFile =
     files.find(f => f.fieldname === 'karaoke_video') ||
     files.find(f => f.fieldname === 'original_audio') ||
@@ -229,29 +180,24 @@ const preprocessingQueue = new Map();
  *   - karaoke_video: file (MP4/WebM)
  *   - original_audio: file (WAV/MP3)
  */
-app.post('/songs/upload', upload.any(), async (req, res) => {
+app.post('/songs/upload', async (req, res) => {
+  const songId = uuidv4();
+  const songDir = path.join(songsDir, songId);
   try {
-    const songId = req.songId;
-    const songName = deriveSongName(req);
-    const songDir = req.songDir;
-
-    // Debug logging
-    console.log('Upload request received:');
-    console.log('- Song ID:', songId);
-    console.log('- Song Name:', songName);
-    console.log('- Song Dir:', songDir);
-    console.log('- Files received:', req.files);
-    console.log('- Body:', req.body);
-
-    // Multer diskStorage already saves files to the correct location
-    // No need to copy them - files are already in songDir with correct names
-    // Log uploaded files for debugging
-    if (req.files && req.files.length > 0) {
-      console.log(`Successfully uploaded ${req.files.length} files:`);
-      req.files.forEach(file => {
-        console.log(`  - ${file.fieldname}: ${file.originalname} -> ${file.path}`);
+    await fs.mkdir(songDir);
+    req.songDir = songDir;
+    try {
+      await new Promise((resolve, reject) => {
+        uploadPair(req, res, err => err ? reject(err) : resolve());
       });
+      if (!req.files?.karaoke_video || !req.files?.original_audio) {
+        throw new Error('Choose both a karaoke video and an original recording.');
+      }
+    } catch (error) {
+      await fs.rm(songDir, { recursive: true, force: true });
+      return res.status(400).json({ error: error.message });
     }
+    const songName = deriveSongName(req);
 
     // Insert into database
     await new Promise((resolve, reject) => {
@@ -305,108 +251,47 @@ async function startPreprocessing(songId, songDir) {
   try {
     // Run preprocessing script
     const pythonScript = path.join(__dirname, '../python/preprocess_full.py');
-    // Find the actual karaoke video and original audio files
     const files = await fs.readdir(songDir);
-    const karaokeVideo = files.find(f => f.startsWith('karaoke.')) ? path.join(songDir, files.find(f => f.startsWith('karaoke.'))) : null;
-    const originalAudio = files.find(f => f.startsWith('original_audio.')) ? path.join(songDir, files.find(f => f.startsWith('original_audio.'))) : null;
-    const outputDir = songDir;
-
-    if (!karaokeVideo || !originalAudio) {
-      console.error('Missing required files:', { karaokeVideo, originalAudio });
-      return;
-    }
+    const karaokeVideo = files.find(f => f.startsWith('karaoke.'));
+    const originalAudio = files.find(f => f.startsWith('original_audio.'));
+    if (!karaokeVideo || !originalAudio) throw new Error('Missing song files.');
 
     const args = [
-      pythonScript,
-      '--song-id', songId,
-      '--karaoke-video', karaokeVideo,
-      '--original-audio', originalAudio,
-      '--output-dir', outputDir,
-      '--device', 'auto'
+      '-u', pythonScript, '--song-id', songId,
+      '--karaoke-video', path.join(songDir, karaokeVideo),
+      '--original-audio', path.join(songDir, originalAudio),
+      '--output-dir', songDir, '--device', 'auto'
     ];
-
-    // Find the Python executable (venv or system fallback)
-    const pythonExecutable = await findPythonExecutable();
-    console.log(`Using Python: ${pythonExecutable}`);
-    const process = spawn(pythonExecutable, args);
-
-    let stdout = '';
+    const child = spawn(await findPythonExecutable(), args);
     let stderr = '';
-
-    process.stdout.on('data', (data) => {
-      stdout += data.toString();
-      console.log(`[${songId}] ${data}`);
-
-      // Parse progress from output
-      const progressMatch = data.toString().match(/(\d+)%/);
-      if (progressMatch) {
-        const progress = parseInt(progressMatch[1]) / 100;
-        job.progress = progress;
-
-        db.run(
-          'UPDATE songs SET preprocessing_progress = ? WHERE id = ?',
-          [progress, songId]
-        );
-      }
+    child.stderr.on('data', data => { stderr = (stderr + data).slice(-4096); });
+    createInterface({ input: child.stdout }).on('line', line => {
+      console.log(`[${songId}] ${line}`);
+      const progress = line.match(/^Progress (\d+)%/);
+      if (!progress) return;
+      job.progress = Number(progress[1]) / 100;
+      db.run('UPDATE songs SET preprocessing_progress = ? WHERE id = ?', [job.progress, songId]);
     });
-
-    process.stderr.on('data', (data) => {
-      stderr += data.toString();
-      console.error(`[${songId}] ERROR: ${data}`);
+    const code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
     });
+    if (code !== 0) throw new Error(stderr.trim().split('\n').at(-1) || 'Preprocessing stopped.');
 
-    process.on('close', async (code) => {
-      if (code === 0) {
-        console.log(`✅ Preprocessing complete for ${songId}`);
-
-        // Load reference data and update database
-        try {
-          const referencePath = path.join(songDir, 'reference.json');
-          const referenceData = JSON.parse(await fs.readFile(referencePath, 'utf8'));
-
-          db.run(
-            `UPDATE songs SET
-              preprocessing_status = 'complete',
-              preprocessing_progress = 1.0,
-              duration = ?,
-              tempo = ?,
-              key = ?
-             WHERE id = ?`,
-            [referenceData.duration, referenceData.tempo, referenceData.key, songId]
-          );
-
-          job.status = 'complete';
-          job.progress = 1.0;
-
-        } catch (error) {
-          console.error(`Failed to load reference data: ${error}`);
-          throw error;
-        }
-
-      } else {
-        console.error(`❌ Preprocessing failed for ${songId} with code ${code}`);
-        console.error(`stderr: ${stderr}`);
-
-        db.run(
-          'UPDATE songs SET preprocessing_status = ?, preprocessing_error = ? WHERE id = ?',
-          ['error', stderr, songId]
-        );
-
-        job.status = 'error';
-        job.error = stderr;
-      }
+    const reference = JSON.parse(await fs.readFile(path.join(songDir, 'reference.json'), 'utf8'));
+    await new Promise((resolve, reject) => {
+      db.run(`UPDATE songs SET preprocessing_status = 'complete', preprocessing_progress = 1,
+              duration = ?, tempo = ?, key = ? WHERE id = ?`,
+        [reference.duration, reference.tempo, reference.key, songId],
+        err => err ? reject(err) : resolve());
     });
-
+    job.status = 'complete';
+    job.progress = 1;
   } catch (error) {
     console.error(`Preprocessing error for ${songId}:`, error);
-
-    db.run(
-      'UPDATE songs SET preprocessing_status = ?, preprocessing_error = ? WHERE id = ?',
-      ['error', error.message, songId]
-    );
-
     job.status = 'error';
-    job.error = error.message;
+    db.run('UPDATE songs SET preprocessing_status = ?, preprocessing_error = ? WHERE id = ?',
+      ['error', error.message, songId]);
   }
 }
 
@@ -455,10 +340,10 @@ async function fileExists(filePath) {
  * Helper: Load song data with assets validation
  */
 async function loadSongData(songId, dbRow = null) {
-  const songsDir = path.join(__dirname, '../songs');
   const refPath = path.join(songsDir, songId, 'reference.json');
-  const videoPath = path.join(songsDir, songId, 'karaoke.mp4');
-  const vocalsPath = path.join(songsDir, songId, 'vocals.wav');
+  const video = await fileExists(path.join(songsDir, songId, 'karaoke.mp4'))
+    ? 'karaoke.mp4' : 'karaoke.webm';
+  const videoPath = path.join(songsDir, songId, video);
 
   // Validate required assets
   if (!(await fileExists(refPath)) || !(await fileExists(videoPath))) {
@@ -474,7 +359,9 @@ async function loadSongData(songId, dbRow = null) {
     return null;
   }
 
-  const hasVocals = await fileExists(vocalsPath);
+  const warp = referenceData.warp_T;
+  const vocals = warp?.semitones ? 'guide.wav' : 'vocals.wav';
+  const hasVocals = await fileExists(path.join(songsDir, songId, vocals));
 
   return {
     id: songId,
@@ -483,8 +370,9 @@ async function loadSongData(songId, dbRow = null) {
     tempo: dbRow?.tempo || referenceData?.tempo || null,
     key: dbRow?.key || referenceData?.key || null,
     uploaded_at: dbRow?.created_at || null,
-    karaoke_video: `/video/${songId}/karaoke.mp4`,
-    reference_vocals: hasVocals ? `/audio/${songId}/vocals.wav` : null,
+    auto_sync: Boolean(warp?.method),
+    karaoke_video: `/video/${songId}/${video}`,
+    reference_vocals: hasVocals ? `/audio/${songId}/${vocals}` : null,
     reference_data: referenceData
   };
 }
@@ -520,7 +408,6 @@ app.get('/library', async (req, res) => {
     }
 
     // Scan filesystem for songs not in DB
-    const songsDir = path.join(__dirname, '../songs');
     const entries = await fs.readdir(songsDir, { withFileTypes: true });
 
     for (const entry of entries) {
@@ -575,100 +462,18 @@ app.get('/library/:id', async (req, res) => {
 // Removed duplicate /songs/:id endpoint - use /library/:id instead
 
 /**
- * Serve audio files (e.g., reference vocals) with range support
- * GET /audio/:song_id/:filename
+ * Express handles byte ranges, HEAD and media types for seeking.
  */
-app.get('/audio/:song_id/:filename', async (req, res) => {
-  const { song_id, filename } = req.params;
-  const audioPath = path.join(__dirname, '../songs', song_id, filename);
-
-  try {
-    await fs.access(audioPath);
-
-    const stat = await fs.stat(audioPath);
-    const fileSize = stat.size;
-    const range = req.headers.range;
-
-    // naive content-type based on extension
-    const ext = path.extname(filename).toLowerCase();
-    const contentType = ext === '.wav' ? 'audio/wav' : ext === '.mp3' ? 'audio/mpeg' : 'application/octet-stream';
-
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-      const chunksize = (end - start) + 1;
-
-      res.writeHead(206, {
-        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-        'Accept-Ranges': 'bytes',
-        'Content-Length': chunksize,
-        'Content-Type': contentType
-      });
-
-      const stream = createReadStream(audioPath, { start, end });
-      stream.pipe(res);
-    } else {
-      res.writeHead(200, {
-        'Content-Length': fileSize,
-        'Content-Type': contentType
-      });
-
-      const stream = createReadStream(audioPath);
-      stream.pipe(res);
-    }
-
-  } catch (error) {
-    res.status(404).json({ error: 'Audio not found' });
-  }
-});
-
-/**
- * Serve video files
- * GET /video/:song_id/:filename
- */
-app.get('/video/:song_id/:filename', async (req, res) => {
-  const { song_id, filename } = req.params;
-  const videoPath = path.join(__dirname, '../songs', song_id, filename);
-
-  try {
-    await fs.access(videoPath);
-
-    // Stream video with range support
-    const stat = await fs.stat(videoPath);
-    const fileSize = stat.size;
-    const range = req.headers.range;
-
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-      const chunksize = (end - start) + 1;
-
-      res.writeHead(206, {
-        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-        'Accept-Ranges': 'bytes',
-        'Content-Length': chunksize,
-        'Content-Type': 'video/mp4'
-      });
-
-      const stream = createReadStream(videoPath, { start, end });
-      stream.pipe(res);
-
-    } else {
-      res.writeHead(200, {
-        'Content-Length': fileSize,
-        'Content-Type': 'video/mp4'
-      });
-
-      const stream = createReadStream(videoPath);
-      stream.pipe(res);
-    }
-
-  } catch (error) {
-    res.status(404).json({ error: 'Video not found' });
-  }
-});
+for (const [route, names] of [
+  ['audio', ['vocals.wav', 'guide.wav']],
+  ['video', ['karaoke.mp4', 'karaoke.webm']]
+]) {
+  app.get('/' + route + '/:song_id/:filename', (req, res) => {
+    const { song_id, filename } = req.params;
+    if (!names.includes(filename)) return res.sendStatus(404);
+    res.sendFile(song_id + '/' + filename, { root: songsDir, dotfiles: 'deny' });
+  });
+}
 
 /**
  * Start session

@@ -3,7 +3,8 @@ import React, { useState, useEffect, useRef } from 'react';
 export default function MicCheck({ onComplete }) {
   const [micPermission, setMicPermission] = useState(null);
   const [audioLevel, setAudioLevel] = useState(0);
-  const [isListening, setIsListening] = useState(false);
+  const [heardAudio, setHeardAudio] = useState(false);
+  const mounted = useRef(false);
 
   const audioContextRef = useRef(null);
   const analyserRef = useRef(null);
@@ -11,7 +12,10 @@ export default function MicCheck({ onComplete }) {
   const animationFrameRef = useRef(null);
 
   useEffect(() => {
+    mounted.current = true;
     return () => {
+      mounted.current = false;
+      audioContextRef.current?.close().catch(() => {});
       if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
       if (microphoneRef.current) microphoneRef.current.getTracks().forEach(track => track.stop());
     };
@@ -27,6 +31,10 @@ export default function MicCheck({ onComplete }) {
         }
       });
 
+      if (!mounted.current) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
       microphoneRef.current = stream;
       setMicPermission(true);
       setupAudioAnalysis(stream);
@@ -84,9 +92,8 @@ export default function MicCheck({ onComplete }) {
         // Combine and normalize
         const rms = Math.max(rmsFreq * 0.5, rmsTime);
         const normalizedLevel = Math.min(rms / 32, 1);
-        const displayLevel = Math.max(normalizedLevel, 0.02);
-
-        setAudioLevel(displayLevel);
+        if (normalizedLevel > 0.02) setHeardAudio(true);
+        setAudioLevel(normalizedLevel);
         animationFrameRef.current = requestAnimationFrame(updateLevel);
       }
     };
@@ -94,8 +101,6 @@ export default function MicCheck({ onComplete }) {
     updateLevel();
   };
 
-  const startListening = () => setIsListening(true);
-  const stopListening = () => setIsListening(false);
   const proceedToLive = () => onComplete();
 
   const getAudioLevelColor = () => {
@@ -116,7 +121,7 @@ export default function MicCheck({ onComplete }) {
     <div className="mic-check-container">
       <div className="mic-check-header">
         <h2 className="neon-text">🎤 MIC CHECK 🎤</h2>
-        <p>Let's make sure everything is working perfectly!</p>
+        <p>Sing a few notes to check your input level.</p>
       </div>
 
       <div className="mic-check-content">
@@ -165,35 +170,15 @@ export default function MicCheck({ onComplete }) {
                 <p className="level-value">{(audioLevel * 100).toFixed(0)}%</p>
               </div>
 
-              <div className="mic-controls">
-                {!isListening ? (
-                  <button
-                    className="retro-button"
-                    onClick={startListening}
-                  >
-                    🎵 START LISTENING
-                  </button>
-                ) : (
-                  <button
-                    className="retro-button"
-                    onClick={stopListening}
-                  >
-                    ⏹️ STOP LISTENING
-                  </button>
-                )}
-              </div>
             </div>
           )}
         </div>
 
-        {/* Instructions */}
         <div className="instructions">
-          <h4>Instructions:</h4>
-          <ul>
-            <li>🎤 Enable microphone and test your audio levels</li>
-            <li>🎵 Sing a few notes to test your setup</li>
-            <li>✨ When ready, proceed to the live performance!</li>
-          </ul>
+          <h4>Check the timing</h4>
+          <p>Play the video with guide vocals to hear how the tracks line up.
+            You only need the microphone for a scored session.</p>
+          <button className="retro-button" onClick={proceedToLive}>Preview without mic</button>
         </div>
 
         {/* Proceed Button */}
@@ -202,11 +187,11 @@ export default function MicCheck({ onComplete }) {
             <button
               className="retro-button large proceed"
               onClick={proceedToLive}
-              disabled={audioLevel < 0.02}
+              disabled={!heardAudio}
             >
-              🚀 START PERFORMANCE
+              Continue to player
             </button>
-            {audioLevel < 0.02 && (
+            {!heardAudio && (
               <p className="warning">⚠️ Please test your microphone first</p>
             )}
           </div>

@@ -1,8 +1,10 @@
+import { pitchAt } from '../timing.js';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 
 const LiveHUD = ({
   referenceData,
   externalTime,
+  onSessionToggle,
   isSessionActive,
   onSessionComplete
 }) => {
@@ -12,10 +14,9 @@ const LiveHUD = ({
   const micStreamRef = useRef(null);
   const isSessionActiveRef = useRef(isSessionActive);
 
-  // Update ref when isSessionActive changes
-  useEffect(() => {
-    isSessionActiveRef.current = isSessionActive;
-  }, [isSessionActive]);
+  const clock = useRef(externalTime);
+  const lastSampleTime = useRef(null);
+  useEffect(() => { clock.current = externalTime; }, [externalTime]);
 
   // Scoring state
   const [currentScore, setCurrentScore] = useState({
@@ -114,6 +115,7 @@ const LiveHUD = ({
    * Initialize audio processing
    */
   const initAudioProcessing = useCallback(async () => {
+    let audioContext;
     try {
       console.log('Initializing audio processing...');
 
@@ -125,7 +127,7 @@ const LiveHUD = ({
         // Note: Some browsers ignore this, but it helps where supported
       });
 
-      const audioContext = audioContextRef.current;
+      audioContext = audioContextRef.current;
 
       // Ensure audio context is running (may be suspended by browser policy)
       if (audioContext.state === 'suspended') {
@@ -133,15 +135,8 @@ const LiveHUD = ({
         console.log('Audio context resumed from suspended state');
       }
 
-      // Load AudioWorklet
-      try {
-        await audioContext.audioWorklet.addModule('/workers/pitch-processor.js');
-        console.log('✅ AudioWorklet loaded successfully');
-      } catch (error) {
-        console.warn('Failed to load AudioWorklet, using fallback:', error);
-        // For now, let's try to continue without AudioWorklet
-        console.log('Continuing without AudioWorklet - basic audio processing only');
-      }
+      await audioContext.audioWorklet.addModule('/workers/pitch-processor.js');
+      if (audioContext !== audioContextRef.current) return;
 
       // Get microphone with browser echo cancellation
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -160,59 +155,21 @@ const LiveHUD = ({
         });
       });
 
-      micStreamRef.current = stream;
-
-      // Create audio nodes
-      const micSource = audioContext.createMediaStreamSource(stream);
-
-      // Try to create AudioWorkletNode, fallback to basic processing
-      try {
-        const workletNode = new AudioWorkletNode(audioContext, 'pitch-processor');
-        audioWorkletRef.current = workletNode;
-
-        // Handle audio data from worklet
-        workletNode.port.onmessage = (event) => {
-          if (event.data.type === 'audio-data') {
-            handleAudioData(event.data);
-          }
-        };
-
-        // Connect nodes
-        // NOTE: Do NOT connect worklet to destination to avoid feedback loop
-        // The worklet only processes audio and sends data via postMessage
-        micSource.connect(workletNode);
-        // workletNode.connect(audioContext.destination); // REMOVED: Causes feedback
-
-        console.log('✅ AudioWorklet processing initialized');
-      } catch (workletError) {
-        console.warn('AudioWorklet failed, using basic audio monitoring:', workletError);
-
-        // Basic fallback - DO NOT connect mic to destination (causes feedback)
-        // Just create a dummy analyser to keep the stream active
-        const analyser = audioContext.createAnalyser();
-        micSource.connect(analyser);
-
-        // Simulate some basic audio data for testing
-        const testInterval = setInterval(() => {
-          if (isSessionActiveRef.current) {
-            handleAudioData({
-              frequency: 440, // A4 note
-              confidence: 0.8,
-              energy: 0.5,
-              centroid: 1000,
-              aecReduction: 0.1,
-              timestamp: Date.now()
-            });
-          } else {
-            clearInterval(testInterval);
-          }
-        }, 100); // Send test data every 100ms
-
-        console.log('✅ Basic audio monitoring initialized');
+      if (audioContext !== audioContextRef.current) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
       }
-
+      micStreamRef.current = stream;
+      const micSource = audioContext.createMediaStreamSource(stream);
+      const node = new AudioWorkletNode(audioContext, 'pitch-processor', { numberOfOutputs: 0 });
+      audioWorkletRef.current = node;
+      node.port.onmessage = ({ data }) => {
+        if (node === audioWorkletRef.current && data.type === 'audio-data') handleAudioData(data);
+      };
+      micSource.connect(node);
     } catch (error) {
-      console.error('Failed to initialize audio:', error);
+      if (!isSessionActiveRef.current || (audioContext && audioContext !== audioContextRef.current)) return;
+      onSessionToggle(false);
 
       // More specific error messages
       if (error.name === 'NotAllowedError') {
@@ -233,26 +190,23 @@ const LiveHUD = ({
         error: error.message
       }));
     }
-  }, []);
+  }, [onSessionToggle, referenceData]);
 
   /**
    * Handle audio data from AudioWorklet
    */
   const handleAudioData = useCallback((data) => {
-    console.log('🎤 Audio data received:', data);
-
-    if (!isSessionActiveRef.current || !referenceData) {
-      console.log('Session not active or no reference data');
+    if (!isSessionActiveRef.current || !referenceData) return;
+    const currentTime = clock.current;
+    // Ignore repeated readings while playback is paused or buffering.
+    if (currentTime === lastSampleTime.current) return;
+    lastSampleTime.current = currentTime;
+    const { frequency, confidence, energy } = data;
+    const refData = pitchAt(referenceData, currentTime);
+    if (!refData) {
+      setLiveMetrics(prev => ({ ...prev, frequency, confidence, centsError: 0 }));
       return;
     }
-
-    const { frequency, confidence, energy, centroid, aecReduction } = data;
-    const currentTime = externalTime;
-
-    // Get reference data for current time
-    const refData = getReferenceDataAtTime(currentTime);
-
-    if (!refData) return;
 
     const hasReliablePitch =
       frequency > 0 &&
@@ -285,23 +239,11 @@ const LiveHUD = ({
       updateCombo(totalFrameScore);
     }
 
-    // Store performance data with size limit to prevent memory bloat
-    const MAX_SAMPLES = 10000; // Limit to ~3-4 minutes at 50fps
-
     performanceData.current.pitchSamples.push(pitchScore);
     performanceData.current.energySamples.push(energyScore);
     performanceData.current.timestamps.push(currentTime);
     performanceData.current.frequencies.push(frequency);
     performanceData.current.energies.push(energy);
-
-    // Remove oldest samples if we exceed the limit (keep most recent)
-    if (performanceData.current.pitchSamples.length > MAX_SAMPLES) {
-      performanceData.current.pitchSamples.shift();
-      performanceData.current.energySamples.shift();
-      performanceData.current.timestamps.shift();
-      performanceData.current.frequencies.shift();
-      performanceData.current.energies.shift();
-    }
 
     // Update live metrics for display
     const centsError = calculateCentsError(frequency, refData.f0);
@@ -328,40 +270,6 @@ const LiveHUD = ({
         : prev.energy
     }));
 
-  }, [referenceData, externalTime]);
-
-  /**
-   * Get reference data at current time
-   */
-  const getReferenceDataAtTime = useCallback((time) => {
-    if (!referenceData || !referenceData.f0_ref_on_k) return null;
-
-    const fps = referenceData.fps || 50;
-    const frameIdx = Math.floor(time * fps);
-
-    if (frameIdx < 0 || frameIdx >= referenceData.f0_ref_on_k.length) {
-      return null;
-    }
-
-    const refPitch = referenceData.f0_ref_on_k[frameIdx];
-
-    // Find nearest beat
-    const beats = referenceData.beats_k || [];
-    const nearestBeat = beats.reduce((prev, curr) => {
-      return Math.abs(curr - time) < Math.abs(prev - time) ? curr : prev;
-    }, beats[0] || 0);
-
-    // Get loudness reference
-    const loudnessRef = referenceData.loudness_ref || [];
-    const loudnessFrame = loudnessRef[Math.floor(frameIdx * loudnessRef.length / referenceData.f0_ref_on_k.length)];
-
-    return {
-      f0: refPitch?.f0 || 0,
-      conf: refPitch?.conf || 0,
-      nearestBeat,
-      beatDistance: Math.abs(time - nearestBeat),
-      loudness: loudnessFrame?.LUFS || -30
-    };
   }, [referenceData]);
 
   /**
@@ -852,7 +760,7 @@ const LiveHUD = ({
       const userY = frequencyToY(liveMetrics.frequency, laneY, laneHeight);
 
       // Draw line connecting to target if there's a current note
-      const refData = getReferenceDataAtTime(externalTime);
+      const refData = pitchAt(referenceData, externalTime);
       if (refData && refData.f0 > 0) {
         const targetY = frequencyToY(refData.f0, laneY, laneHeight);
         ctx.strokeStyle = liveMetrics.confidence > 0.5 ? 'rgba(0, 255, 0, 0.5)' : 'rgba(255, 255, 0, 0.5)';
@@ -1213,16 +1121,9 @@ const LiveHUD = ({
    * Detect session end and compute results
    */
   useEffect(() => {
-    // Check if session transitioned from active to inactive
-    if (prevSessionActiveRef.current && !isSessionActive && performanceData.current.timestamps.length > 0) {
-      console.log('🎤 Session ended, computing final results...');
-
+    if (prevSessionActiveRef.current && !isSessionActive) {
       const results = computeFinalResults();
-
-      if (results && onSessionComplete) {
-        console.log('🎤 Final results:', results);
-        onSessionComplete(results);
-      }
+      if (results) onSessionComplete?.(results);
     }
 
     // Update previous state
@@ -1233,99 +1134,28 @@ const LiveHUD = ({
    * Initialize audio when session starts
    */
   useEffect(() => {
-    if (isSessionActiveRef.current) {
-      console.log('🎤 Session active, initializing audio processing...');
-
-      // Reset performance data when starting a new session
-      if (!prevSessionActiveRef.current) {
-        console.log('🎤 Resetting performance data for new session');
-        performanceData.current = {
-          pitchSamples: [],
-          energySamples: [],
-          timestamps: [],
-          combos: [],
-          maxCombo: 0,
-          currentCombo: 0,
-          frequencies: [],
-          energies: []
-        };
-
-        // Clear combo hide timeout and cooldown
-        if (comboHideTimeoutRef.current) {
-          clearTimeout(comboHideTimeoutRef.current);
-          comboHideTimeoutRef.current = null;
-        }
-        comboCooldownRef.current = false;
-
-        // Reset combo display
-        setLiveMetrics(prev => ({
-          ...prev,
-          combo: 0
-        }));
-        keyShiftState.current = {
-          detectedOffset: 0,
-          confidence: 0,
-          samples: []
-        };
-        // Reset energy tracking for new session
-        energyTracking.current = {
-          minEnergySeen: Infinity,
-          maxEnergySeen: 0,
-          initialized: false
-        };
-        // Reset pitch smoothing buffer
-        pitchSmoothingState.current = {
-          centsErrorBuffer: [],
-          maxBufferSize: 10
-        };
-      }
-
-      if (!audioContextRef.current) {
-        initAudioProcessing();
-      } else {
-        console.log('🎤 Audio context already exists, ensuring processing is active');
-        // Audio context exists, make sure we're processing
-        if (audioWorkletRef.current) {
-          console.log('🎤 AudioWorklet is active');
-        } else {
-          console.log('🎤 AudioWorklet not active, reinitializing...');
-          initAudioProcessing();
-        }
-      }
-    } else {
-      console.log('🎤 Session inactive, stopping audio processing');
-      // Stop audio processing when session ends
-      if (micStreamRef.current) {
-        micStreamRef.current.getTracks().forEach(track => track.stop());
-        micStreamRef.current = null;
-      }
-      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
-        audioContextRef.current.close().catch(() => {});
-        audioContextRef.current = null;
-      }
-      audioWorkletRef.current = null;
-
-      // Clear combo hide timeout and cooldown
-      if (comboHideTimeoutRef.current) {
-        clearTimeout(comboHideTimeoutRef.current);
-        comboHideTimeoutRef.current = null;
-      }
-      comboCooldownRef.current = false;
-    }
+    isSessionActiveRef.current = isSessionActive;
+    if (!isSessionActive) return;
+    lastSampleTime.current = clock.current;
+    performanceData.current = {
+      pitchSamples: [], energySamples: [], timestamps: [], combos: [],
+      maxCombo: 0, currentCombo: 0, frequencies: [], energies: []
+    };
+    setCurrentScore({ total: 0, pitch: 0, energy: 0 });
+    setLiveMetrics({ frequency: 0, confidence: 0, combo: 0, centsError: 0, energyMatch: 0 });
+    keyShiftState.current = { detectedOffset: 0, confidence: 0, samples: [] };
+    energyTracking.current = { minEnergySeen: Infinity, maxEnergySeen: 0, initialized: false };
+    pitchSmoothingState.current.centsErrorBuffer = [];
+    initAudioProcessing();
 
     return () => {
-      // Cleanup on unmount
-      if (micStreamRef.current) {
-        micStreamRef.current.getTracks().forEach(track => track.stop());
-      }
-      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
-        audioContextRef.current.close().catch(() => {});
-      }
-      // Clear combo hide timeout and cooldown
-      if (comboHideTimeoutRef.current) {
-        clearTimeout(comboHideTimeoutRef.current);
-        comboHideTimeoutRef.current = null;
-      }
+      isSessionActiveRef.current = false;
+      micStreamRef.current?.getTracks().forEach(track => track.stop());
+      micStreamRef.current = null;
+      audioWorkletRef.current = null;
+      audioContextRef.current?.close().catch(() => {});
+      audioContextRef.current = null;
+      clearTimeout(comboHideTimeoutRef.current);
       comboCooldownRef.current = false;
     };
   }, [isSessionActive, initAudioProcessing]);

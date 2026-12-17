@@ -92,12 +92,15 @@
     },
     "warp_T": {
       "type": "object",
-      "description": "DTW alignment mapping from karaoke to reference timeline",
+      "description": "Map from video seconds to studio seconds. Negative times precede the guide.",
       "required": ["tk", "tref", "quality", "segments"],
       "properties": {
+        "method": { "type": "string", "description": "Matcher and algorithm version" },
+        "coverage": { "type": "number", "minimum": 0, "maximum": 1 },
+        "semitones": { "type": "integer", "description": "Pitch adjustment applied to vocals and targets" },
         "tk": {
           "type": "array",
-          "description": "Karaoke timeline grid (seconds)",
+          "description": "Karaoke anchor times in seconds, paired with tref",
           "items": {
             "type": "number"
           }
@@ -140,7 +143,7 @@
               },
               "quality": {
                 "type": "number",
-                "description": "Segment R² score",
+                "description": "Local musical similarity",
                 "minimum": 0,
                 "maximum": 1
               }

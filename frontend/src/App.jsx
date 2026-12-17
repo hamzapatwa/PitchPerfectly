@@ -23,6 +23,7 @@ function App() {
   const [sessionResults, setSessionResults] = useState(null);
 
   const handleSongSelect = (songData) => {
+    setVideoTime(0);
     setSelectedSong(songData);
     setCurrentScreen('mic-check');
   };
@@ -100,7 +101,6 @@ function App() {
             <VideoKaraokePlayer
               songData={selectedSong}
               apiBase={API_BASE}
-              onSessionComplete={handleSessionComplete}
               onStartSession={async () => {
                 try {
                   const response = await fetch(`${API_BASE}/sessions/start`, {
@@ -120,16 +120,17 @@ function App() {
                 } catch (error) {
                   console.error('Error starting session:', error);
                   alert(`Failed to start session: ${error.message}`);
-                  setIsSessionActive(false);
+                  return false;
                 }
               }}
-              onTimeUpdate={(t) => setVideoTime(t)}
+              onTimeUpdate={setVideoTime}
               isSessionActive={isSessionActive}
-              onSessionToggle={(active) => setIsSessionActive(active)}
+              onSessionToggle={setIsSessionActive}
             />
             <LiveHUD
               referenceData={selectedSong?.reference_data}
               externalTime={videoTime}
+              onSessionToggle={setIsSessionActive}
               isSessionActive={isSessionActive}
               onSessionComplete={handleSessionComplete}
             />
@@ -156,31 +157,28 @@ function App() {
   return (
     <div className="app">
       <header className="app-header">
-        <h1 className="neon-title">🎤 PitchPerfectly 🎤</h1>
-      </header>
-
-      <main className="app-main">
-        {renderCurrentScreen()}
-      </main>
-
-      <footer className="app-footer">
+        <h1 className="wordmark"><span aria-hidden="true">▂▆█▅▂</span> PitchPerfectly</h1>
         <div className="controls">
           <button
             className="retro-button"
             onClick={startNewSession}
             disabled={currentScreen === 'library'}
           >
-            🎵 SONG LIBRARY
+            Library
           </button>
           <button
             className="retro-button"
             onClick={() => setCurrentScreen('results')}
-            disabled={!sessionId}
+            disabled={!sessionId || isSessionActive}
           >
-            📊 LEADERBOARD
+            Results
           </button>
         </div>
-      </footer>
+      </header>
+
+      <main className="app-main">
+        {renderCurrentScreen()}
+      </main>
     </div>
   );
 }

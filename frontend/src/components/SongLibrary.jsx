@@ -1,134 +1,150 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import '../styles/library.css';
+
+async function request(url, options) {
+  const response = await fetch(url, options);
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'Could not reach the library.');
+  return result;
+}
+
+function durationLabel(duration) {
+  if (!duration) return '—';
+  return Math.floor(duration / 60) + ':' + String(Math.floor(duration % 60)).padStart(2, '0');
+}
 
 export default function SongLibrary({ onSongSelect, apiBase }) {
   const [songs, setSongs] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [selectedSong, setSelectedSong] = useState(null);
+  const [query, setQuery] = useState('');
+  const [opening, setOpening] = useState(null);
+  const [adding, setAdding] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [job, setJob] = useState(() => sessionStorage.getItem('processingSong'));
+  const [progress, setProgress] = useState(0);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
 
-  useEffect(() => {
-    loadLibrary();
-  }, []);
-
-  const loadLibrary = async () => {
+  const loadLibrary = useCallback(async () => {
+    setLoading(true);
+    setError('');
     try {
-      const response = await fetch(`${apiBase}/library`);
-      const data = await response.json();
-      setSongs(data);
-    } catch (error) {
-      console.error('Failed to load library:', error);
+      setSongs(await request(apiBase + '/library'));
+    } catch (err) {
+      setError('Could not load songs. Check the server and refresh.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [apiBase]);
 
-  const handleSongSelect = async (song) => {
-    try {
-      const response = await fetch(`${apiBase}/library/${song.id}`);
-      if (!response.ok) {
-        const err = await response.json().catch(() => ({}));
-        console.error('Failed to load song details:', err.error || response.statusText);
-        alert(`Failed to load song: ${err.error || response.statusText}`);
-        return;
+  useEffect(() => { loadLibrary(); }, [loadLibrary]);
+
+  useEffect(() => {
+    if (!job) return;
+    let disposed = false;
+    let timer;
+    const poll = async () => {
+      try {
+        const data = await request(apiBase + '/songs/' + job + '/status');
+        if (disposed) return;
+        if (data.status === 'complete' || data.status === 'error') {
+          sessionStorage.removeItem('processingSong');
+          setJob(null);
+          if (data.status === 'error') {
+            setError(data.error || 'Could not process this pair.');
+            return;
+          }
+          setMessage('Song added. Select it to check the sync or start singing.');
+          setQuery('');
+          loadLibrary();
+          return;
+        }
+        setProgress(Math.round(data.progress * 100));
+        timer = setTimeout(poll, 2000);
+      } catch (err) {
+        if (disposed) return;
+        setError('Lost contact with the processing job. Refresh to check the library.');
+        sessionStorage.removeItem('processingSong');
+        setJob(null);
       }
-      const songData = await response.json();
-      setSelectedSong(songData);
-      onSongSelect(songData);
-    } catch (error) {
-      console.error('Failed to load song details:', error);
-      alert(`Failed to load song: ${error.message}`);
+    };
+    poll();
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [job, apiBase, loadLibrary]);
+
+  async function upload(event) {
+    event.preventDefault();
+    setUploading(true);
+    setError('');
+    setMessage('');
+    try {
+      const body = new FormData(event.currentTarget);
+      const data = await request(apiBase + '/songs/upload', { method: 'POST', body });
+      sessionStorage.setItem('processingSong', data.song_id);
+      setProgress(0);
+      setJob(data.song_id);
+      setAdding(false);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUploading(false);
     }
-  };
-
-  const formatDate = (dateString) => {
-    return new Date(dateString).toLocaleDateString();
-  };
-
-  if (loading) {
-    return (
-      <div className="library-container">
-        <div className="loading">
-          <div className="spinner"></div>
-          <h2>LOADING LIBRARY...</h2>
-        </div>
-      </div>
-    );
   }
 
+  async function openSong(id) {
+    setOpening(id);
+    try {
+      onSongSelect(await request(apiBase + '/library/' + id));
+    } catch (err) {
+      setError(err.message);
+      setOpening(null);
+    }
+  }
+
+  const filtered = songs.filter(song => song.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const stage = progress >= 95 ? 'Saving' : progress >= 70 ? 'Mapping vocals' :
+    progress >= 60 ? 'Matching tracks' : progress >= 10 ? 'Separating vocals' : 'Reading video';
+
   return (
-    <div className="library-container">
-      <div className="library-header">
-        <h1 className="neon-title">🎵 SONG LIBRARY 🎵</h1>
-        <div className="library-controls">
-          <button
-            className="retro-button"
-            onClick={loadLibrary}
-          >
-            🔄 REFRESH
-          </button>
-        </div>
+    <section className="collection" aria-label="Song library">
+      <div className="collection-tools">
+        <h2>Song library <small>{songs.length}</small></h2>
+        <button onClick={loadLibrary} disabled={loading}>Refresh</button>
+        <button className="primary" disabled={!!job || uploading} aria-expanded={adding}
+          onClick={() => setAdding(!adding)}>{adding ? 'Cancel' : '+ Add song'}</button>
       </div>
 
-      <div className="library-content">
-        {songs.length === 0 ? (
-          <div className="empty-library">
-            <h2>🎤 NO SONGS IN LIBRARY</h2>
-            <p>Place preprocessed references and videos to get started.</p>
-          </div>
-        ) : (
-          <div className="songs-grid">
-            {songs.map((song) => (
-              <div
-                key={song.id}
-                className={`song-card ${selectedSong?.id === song.id ? 'selected' : ''}`}
-                onClick={() => handleSongSelect(song)}
-              >
-                <div className="song-info">
-                  <h3 className="song-title">{song.name}</h3>
-                  <p className="song-date">Added: {formatDate(song.uploaded_at)}</p>
-                  <div className="song-status">
-                    <span className="status-badge ready">✅ READY</span>
-                  </div>
-                </div>
-                <div className="song-actions">
-                  <button
-                    className="retro-button small"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSongSelect(song);
-                    }}
-                  >
-                    🎤 SING
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+      {adding && <form onSubmit={upload}>
+        <p>Choose the same arrangement for both files. Leave the intros and count-ins intact.</p>
+        <label>Song title<input name="song_name" required maxLength={150} placeholder="Artist – Title" /></label>
+        <label>Karaoke video · MP4 or WebM<input name="karaoke_video" type="file" accept=".mp4,.webm" required /></label>
+        <label>Original with vocals · MP3 or WAV<input name="original_audio" type="file" accept=".mp3,.wav" required /></label>
+        <button className="primary" disabled={uploading}>{uploading ? 'Uploading…' : 'Upload and sync'}</button>
+      </form>}
 
-      {selectedSong && (
-        <div className="song-details">
-          <h3>Selected: {selectedSong.name}</h3>
-          <div className="song-metadata">
-            <div className="metadata-item">
-              <span className="label">Duration:</span>
-              <span className="value">{selectedSong.reference_data?.duration?.toFixed(1)}s</span>
-            </div>
-            <div className="metadata-item">
-              <span className="label">Tempo:</span>
-              <span className="value">{selectedSong.reference_data?.tempo?.toFixed(1)} BPM</span>
-            </div>
-            <div className="metadata-item">
-              <span className="label">Key:</span>
-              <span className="value">{selectedSong.reference_data?.key}</span>
-            </div>
-            <div className="metadata-item">
-              <span className="label">Phrases:</span>
-              <span className="value">{selectedSong.reference_data?.phrases?.length}</span>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+      {job && <div className="job" role="status">{stage} · {progress}%
+        <progress aria-label="Song processing" max="100" value={progress} />
+        You can sing another song while this runs.
+      </div>}
+      {message && <p role="status">{message}</p>}
+      {error && <p role="alert">{error}</p>}
+      <input type="search" value={query} onChange={e => setQuery(e.target.value)}
+        placeholder="Search by artist or title" aria-label="Search songs" />
+      {loading ? <p role="status">Loading songs…</p> :
+        !filtered.length ? <p>{songs.length ? 'No songs match your search.' : 'Add your first song to get started.'}</p> :
+        <div className="track-list">
+          {filtered.map((song, index) => (
+            <button className="track" key={song.id} disabled={!!opening} onClick={() => openSong(song.id)}>
+              <span className="number">{String(index + 1).padStart(2, '0')}</span>
+              <span className="name">{song.name}
+                <small>{[song.key, song.tempo && Math.round(song.tempo) + ' BPM',
+                  song.auto_sync ? 'Auto sync' : 'Legacy sync'].filter(Boolean).join('  ·  ')}</small>
+              </span>
+              <span className="length">{durationLabel(song.duration)}</span>
+              <span className="sing">{opening === song.id ? 'Loading…' : 'Sing →'}</span>
+            </button>
+          ))}
+        </div>}
+    </section>
   );
 }
