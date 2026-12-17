@@ -1,186 +1,168 @@
-import React, { useState } from 'react';
-import './styles/retro.css';
-import './styles/video-karaoke.css';
-import SongLibrary from './components/SongLibrary';
-import VideoKaraokePlayer from './components/VideoKaraokePlayer';
-import LiveHUD from './components/LiveHUD';
-import MicCheck from './components/MicCheck';
-import ResultsScreen from './components/ResultsScreen';
+import React, { useEffect, useState } from 'react';
+import { Library, History, Trophy, Plus, AudioLines, SlidersHorizontal } from 'lucide-react';
+import SongLibrary, { Upload } from './components/SongLibrary';
+import Player from './components/Player';
+import { HistoryScreen, Leaderboard, Results } from './components/Performance';
+import { Settings } from './components/Microphone';
+import SyncEditor from './components/SyncEditor';
+import { api } from './ui';
 
-// Use current host for API calls (works both locally and on deployed server)
-// In dev mode (port 3000), point to backend on port 8080
-const API_BASE = window.location.port === '3000'
-  ? 'http://localhost:8080'
-  : window.location.origin;
-
-function App() {
-  const [currentScreen, setCurrentScreen] = useState('library'); // library, mic-check, karaoke, results
-  const [selectedSong, setSelectedSong] = useState(null);
-  const [sessionId, setSessionId] = useState(null);
-  const [playerName, setPlayerName] = useState('');
-  const [videoTime, setVideoTime] = useState(0);
-  const [isSessionActive, setIsSessionActive] = useState(false);
-  const [sessionResults, setSessionResults] = useState(null);
-
-  const handleSongSelect = (songData) => {
-    setVideoTime(0);
-    setSelectedSong(songData);
-    setCurrentScreen('mic-check');
+const nav = [
+  ['Library', Library],
+  ['History', History],
+  ['Leaderboard', Trophy],
+];
+export default function App() {
+  const [page, setPage] = useState({ name: 'Library' });
+  const [modal, setModal] = useState(null);
+  const [revision, setRevision] = useState(0);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const [prefs, setPrefs] = useState(() =>
+    JSON.parse(localStorage.getItem('pitch-prefs') || '{"octave":true,"latency":null}'),
+  );
+  const [active, setActive] = useState(false);
+  const refresh = () => setRevision((n) => n + 1);
+  const close = () => setModal(null);
+  const navigate = (dest) => {
+    setError('');
+    setPage(dest);
+    setActive(false);
+    window.scrollTo(0, 0);
   };
-
-  const handleMicCheckComplete = () => {
-    setCurrentScreen('karaoke');
-  };
-
-  const handleSessionComplete = async (results) => {
+  async function openSong(id, phrase = null) {
+    setPending(true);
     try {
-      // Save results to backend if sessionId exists
-      if (sessionId) {
-        await fetch(`${API_BASE}/sessions/${sessionId}/finish`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(results)
-        }).catch(err => console.warn('Failed to save results to backend:', err));
-
-        // Submit to leaderboard if player name provided
-        if (playerName) {
-          await fetch(`${API_BASE}/leaderboard/submit`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              session_id: sessionId,
-              player_name: playerName,
-              scores: results.totals,
-              badges: results.badges
-            })
-          }).catch(err => console.warn('Failed to submit to leaderboard:', err));
-        }
-      } else {
-        console.warn('No session ID, results not saved to backend');
-      }
-
-      // Store results for display
-      setSessionResults(results);
-      setCurrentScreen('results');
-    } catch (error) {
-      console.error('Error in handleSessionComplete:', error);
-      setSessionResults(results);
-      setCurrentScreen('results');
+      const song = await api('/library/' + encodeURIComponent(id));
+      navigate({ name: 'Player', song, phrase });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPending(false);
     }
-  };
-
-  const startNewSession = () => {
-    setCurrentScreen('library');
-    setSelectedSong(null);
-    setSessionId(null);
-    setPlayerName('');
-    setIsSessionActive(false);
-    setSessionResults(null);
-  };
-
-  const renderCurrentScreen = () => {
-    switch (currentScreen) {
-      case 'library':
-        return (
-          <SongLibrary
-            onSongSelect={handleSongSelect}
-            apiBase={API_BASE}
-          />
-        );
-
-      case 'mic-check':
-        return (
-          <MicCheck
-            onComplete={handleMicCheckComplete}
-          />
-        );
-
-      case 'karaoke':
-        return (
-          <div className="karaoke-stage">
-            <VideoKaraokePlayer
-              songData={selectedSong}
-              apiBase={API_BASE}
-              onStartSession={async () => {
-                try {
-                  const response = await fetch(`${API_BASE}/sessions/start`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      song_id: selectedSong.id
-                    })
-                  });
-                  if (!response.ok) {
-                    const errorData = await response.json();
-                    console.error('Failed to start session:', errorData);
-                    throw new Error(errorData.error || 'Failed to start session');
-                  }
-                  const result = await response.json();
-                  setSessionId(result.session_id);
-                } catch (error) {
-                  console.error('Error starting session:', error);
-                  alert(`Failed to start session: ${error.message}`);
-                  return false;
-                }
-              }}
-              onTimeUpdate={setVideoTime}
-              isSessionActive={isSessionActive}
-              onSessionToggle={setIsSessionActive}
-            />
-            <LiveHUD
-              referenceData={selectedSong?.reference_data}
-              externalTime={videoTime}
-              onSessionToggle={setIsSessionActive}
-              isSessionActive={isSessionActive}
-              onSessionComplete={handleSessionComplete}
-            />
-          </div>
-        );
-
-      case 'results':
-        return (
-          <ResultsScreen
-            sessionId={sessionId}
-            results={sessionResults}
-            apiBase={API_BASE}
-            onNewSession={startNewSession}
-            playerName={playerName}
-            onPlayerNameChange={setPlayerName}
-          />
-        );
-
-      default:
-        return <div>Unknown screen</div>;
-    }
-  };
-
+  }
+  function results(id, name, result) {
+    navigate({ name: 'Results', id, title: name, result });
+  }
+  useEffect(() => {
+    document.title = page.name + ' · PitchPerfectly';
+  }, [page.name]);
   return (
-    <div className="app">
-      <header className="app-header">
-        <h1 className="wordmark"><span aria-hidden="true">▂▆█▅▂</span> PitchPerfectly</h1>
-        <div className="controls">
+    <>
+      <header>
+        <div className="shell top">
           <button
-            className="retro-button"
-            onClick={startNewSession}
-            disabled={currentScreen === 'library'}
+            className="logo plain"
+            disabled={active || pending}
+            onClick={() => navigate({ name: 'Library' })}
           >
-            Library
+            <span>
+              <AudioLines size={25} strokeWidth={2.6} />
+            </span>
+            PitchPerfectly
           </button>
-          <button
-            className="retro-button"
-            onClick={() => setCurrentScreen('results')}
-            disabled={!sessionId || isSessionActive}
-          >
-            Results
-          </button>
+          <nav aria-label="Main">
+            {nav.map(([label, Icon]) => (
+              <button
+                key={label}
+                disabled={active || pending}
+                aria-current={label === page.name ? 'page' : undefined}
+                onClick={() => navigate({ name: label })}
+              >
+                <Icon size={17} />
+                {label}
+              </button>
+            ))}
+          </nav>
+          <div className="actions">
+            <button
+              className="icon"
+              title="Mic and scoring"
+              aria-label="Mic and scoring"
+              disabled={active}
+              onClick={() => setModal({ name: 'settings' })}
+            >
+              <SlidersHorizontal size={19} />
+            </button>
+            <button
+              className="primary"
+              disabled={active}
+              onClick={() => setModal({ name: 'upload' })}
+            >
+              <Plus size={18} />
+              Add song
+            </button>
+          </div>
         </div>
       </header>
-
-      <main className="app-main">
-        {renderCurrentScreen()}
+      <main className="shell" aria-busy={pending}>
+        {error && <p role="alert">{error}</p>}
+        {pending && (
+          <div className="toast" role="status">
+            Loading track…
+          </div>
+        )}
+        {page.name === 'Library' && <SongLibrary {...{ revision, openSong, setModal, pending }} />}
+        {page.name === 'Player' && (
+          <Player
+            key={page.song.id + '-' + page.song.sync_id}
+            {...page}
+            {...{ prefs, results, setModal, active, setActive }}
+            back={() => navigate({ name: 'Library' })}
+          />
+        )}
+        {page.name === 'History' && <HistoryScreen results={results} />}
+        {page.name === 'Leaderboard' && (
+          <>
+            {page.take && <button onClick={() => navigate(page.take)}>Back to results</button>}
+            <Leaderboard openSong={openSong} />
+          </>
+        )}
+        {page.name === 'Results' && (
+          <Results
+            {...page}
+            openSong={openSong}
+            history={() => navigate({ name: 'History' })}
+            board={() =>
+              navigate({
+                name: 'Leaderboard',
+                take: { name: 'Results', title: page.title, id: page.id },
+              })
+            }
+          />
+        )}
       </main>
-    </div>
+      {modal?.name === 'settings' && (
+        <Settings
+          {...{ prefs, close }}
+          save={(value) => {
+            localStorage.setItem('pitch-prefs', JSON.stringify(value));
+            setPrefs(value);
+            close();
+          }}
+        />
+      )}
+      {modal?.name === 'upload' && (
+        <Upload
+          close={close}
+          added={() => {
+            close();
+            refresh();
+            navigate({ name: 'Library' });
+          }}
+        />
+      )}
+      {modal?.name === 'sync' && (
+        <SyncEditor
+          {...modal}
+          close={close}
+          saved={(song) => {
+            close();
+            refresh();
+            navigate(song ? { name: 'Player', song } : { name: 'Library' });
+          }}
+        />
+      )}
+    </>
   );
 }
-
-export default App;

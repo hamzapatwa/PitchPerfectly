@@ -37,7 +37,7 @@ def load_performance(path: str) -> Dict:
 
 def extract_phrase_pitch(times: np.ndarray, f0: np.ndarray, start: float, end: float) -> Tuple[np.ndarray, np.ndarray]:
     """Extract pitch contour for a phrase."""
-    mask = (times >= start) & (times <= end)
+    mask = (times >= start) & (times < end)
     return times[mask], f0[mask]
 
 
@@ -51,20 +51,22 @@ def align_phrase_dtw(ref_pitch: np.ndarray, singer_pitch: np.ndarray) -> Tuple[f
         - aligned indices for singer
     """
     # Filter out unvoiced regions (f0 == 0)
-    ref_voiced = ref_pitch[ref_pitch > 0]
-    singer_voiced = singer_pitch[singer_pitch > 0]
+    ref_voiced = ref_pitch[ref_pitch > 0].astype(np.float64)
+    singer_voiced = singer_pitch[singer_pitch > 0].astype(np.float64)
 
     if len(ref_voiced) < 3 or len(singer_voiced) < 3:
         return 1.0, np.array([]), np.array([])
 
-    # Compute DTW distance
-    distance = dtw.distance(ref_voiced, singer_voiced)
+    # Compute the path and its cost together. Use the compiled extension
+    # where available and retain the pure Python fallback.
+    raw_path, distance = dtw.warping_path(ref_voiced, singer_voiced, include_distance=True,
+                                          use_c=dtw.dtw_cc is not None)
 
     # Normalize by sequence length
     normalized_cost = distance / max(len(ref_voiced), len(singer_voiced))
 
     # Get alignment path
-    path = np.asarray(dtw.warping_path(ref_voiced, singer_voiced))
+    path = np.asarray(raw_path)
 
     ref_indices = np.flatnonzero(ref_pitch > 0)[path[:, 0]]
     singer_indices = np.flatnonzero(singer_pitch > 0)[path[:, 1]]
@@ -144,9 +146,8 @@ def calculate_phrase_metrics(
 
     timing_offset = float(np.mean(timing_offsets)) if timing_offsets else 0.0
 
-    # Calculate on-beat percentage (simplified)
-    # In a full implementation, compare to beat grid
-    on_beat_pct = accuracy  # Placeholder
+    # Fraction of aligned vocal frames within 100 ms of the reference.
+    on_beat_pct = float(np.mean(np.abs(timing_offsets) <= .1)) if timing_offsets else 0.0
 
     return {
         'accuracy': float(accuracy),

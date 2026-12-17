@@ -1,7 +1,7 @@
 {
   "name": "karaoke-arcade-backend",
   "version": "1.0.0",
-  "description": "Retro arcade karaoke web app backend",
+  "description": "PitchPerfectly local library and scoring API",
   "type": "module",
   "main": "server.js",
   "scripts": {
@@ -9,10 +9,8 @@
     "dev": "node --watch server.js"
   },
   "dependencies": {
-    "express": "^4.18.2",
-    "multer": "^1.4.5-lts.1",
-    "sqlite3": "^5.1.6",
-    "uuid": "^9.0.1"
+    "express": "4.22.3",
+    "multer": "2.5.0"
   },
   "keywords": [
     "karaoke",
@@ -20,5 +18,8 @@
     "analysis"
   ],
   "author": "Karaoke Arcade Team",
-  "license": "MIT"
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  }
 }

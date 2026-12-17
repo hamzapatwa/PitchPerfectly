@@ -1,24 +1,13 @@
-numpy>=1.21.0
-librosa>=0.10.0
-soundfile>=0.12.0
-scipy>=1.9.0
-
-# PyTorch with MPS (Metal Performance Shaders) support for Apple Silicon
-torch>=2.0.0
-torchaudio>=2.0.0
-
-# Vocal separation (Apple Silicon optimized)
-demucs>=4.0.0
-
-# Pitch extraction (torch-crepe for MPS, fallback to CREPE)
-torchcrepe>=0.0.19
-crepe>=0.0.12
-
-# Audio features and alignment
-dtaidistance>=2.3.10  # Fast DTW implementation
-
-# Utilities
-matplotlib>=3.5.0
-scikit-learn>=1.1.0
-av>=10.0.0  # Video processing (ffmpeg bindings)
-tqdm>=4.65.0
+numpy==2.3.3
+librosa==0.11.0
+soundfile==0.13.1
+scipy==1.16.2
+numba==0.62.1
+torch==2.8.0
+torchaudio==2.8.0
+demucs==4.0.1
+torchcrepe==0.0.24
+dtaidistance==2.3.13
+scikit-learn==1.7.2
+av==16.0.1
+tqdm==4.67.1

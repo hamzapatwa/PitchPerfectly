@@ -152,6 +152,11 @@
         }
       }
     },
+    "studio_pitch": {
+      "description": "Unwarped voiced pitch samples in studio seconds after key compensation.",
+      "type": "array",
+      "items": { "$ref": "#/properties/f0_ref_on_k/items" }
+    },
     "f0_ref_on_k": {
       "type": "array",
       "description": "Warped reference pitch on karaoke timeline",
@@ -161,7 +166,7 @@
         "properties": {
           "t": {
             "type": "number",
-            "description": "Time on karaoke timeline (seconds)",
+            "description": "Time on the corresponding track (seconds)",
             "minimum": 0
           },
           "f0": {

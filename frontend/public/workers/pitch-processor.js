@@ -4,8 +4,7 @@
  * This processor handles:
  * 1. Microphone input capture
  * 2. Real-time pitch estimation (YIN algorithm)
- * 3. Energy/loudness calculation
- * 4. Spectral centroid (brightness)
+ * 3. RMS level for gating
  */
 
 class PitchProcessor extends AudioWorkletProcessor {
@@ -19,12 +18,8 @@ class PitchProcessor extends AudioWorkletProcessor {
 
     // YIN algorithm parameters
     this.yinThreshold = 0.15;
-    this.minFreq = 80;   // ~E2
+    this.minFreq = 65; // C2
     this.maxFreq = 1000; // ~C6
-
-    // Energy tracking
-    this.energySmoothing = 0.3;
-    this.smoothedEnergy = 0;
 
     this.yinBuffer = new Float32Array(this.bufferSize / 2);
   }
@@ -56,7 +51,7 @@ class PitchProcessor extends AudioWorkletProcessor {
 
     for (let tau = 1; tau < halfBufferSize; tau++) {
       runningSum += yinBuffer[tau];
-      yinBuffer[tau] = runningSum ? yinBuffer[tau] * tau / runningSum : 1;
+      yinBuffer[tau] = runningSum ? (yinBuffer[tau] * tau) / runningSum : 1;
     }
 
     // Find absolute threshold
@@ -111,25 +106,6 @@ class PitchProcessor extends AudioWorkletProcessor {
   }
 
   /**
-   * Calculate spectral centroid (brightness)
-   */
-  calculateSpectralCentroid(buffer, sampleRate) {
-    // Simple FFT-free approximation using zero-crossing rate
-    let zeroCrossings = 0;
-    for (let i = 1; i < buffer.length; i++) {
-      if ((buffer[i-1] >= 0 && buffer[i] < 0) || (buffer[i-1] < 0 && buffer[i] >= 0)) {
-        zeroCrossings++;
-      }
-    }
-
-    // Estimate centroid from zero-crossing rate
-    const zcr = zeroCrossings / buffer.length;
-    const estimatedCentroid = zcr * sampleRate / 2;
-
-    return estimatedCentroid;
-  }
-
-  /**
    * Process audio samples
    */
   process(inputs, outputs, parameters) {
@@ -155,23 +131,13 @@ class PitchProcessor extends AudioWorkletProcessor {
         // Calculate pitch
         const pitchResult = this.estimatePitch(this.buffer, sampleRate);
 
-        // Calculate energy
-        const rms = this.calculateRMS(this.buffer);
-        this.smoothedEnergy = this.energySmoothing * rms +
-                             (1 - this.energySmoothing) * this.smoothedEnergy;
-
-        // Calculate spectral centroid
-        const centroid = this.calculateSpectralCentroid(this.buffer, sampleRate);
-
         // Send data to main thread
         this.port.postMessage({
           type: 'audio-data',
           frequency: pitchResult.frequency,
           confidence: pitchResult.confidence,
-          energy: this.smoothedEnergy,
-          rms: rms,
-          centroid: centroid,
-          timestamp: currentTime
+          rms: this.calculateRMS(this.buffer),
+          timestamp: currentTime + (i + 1 - this.bufferSize / 2) / sampleRate,
         });
       }
     }

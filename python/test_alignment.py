@@ -67,9 +67,14 @@ class SyncTests(unittest.TestCase):
 
     def test_refinement_uses_recorded_frequencies_and_voiced_indices(self):
         from refine_results import refine_results
-        ref = dict(phrases_k=[dict(id=1, start=0., end=2.)],
+        ref = dict(phrases_k=[dict(id=1, start=0., end=2.1)],
                    f0_ref_on_k=[dict(t=t, f0=f) for t, f in enumerate([220, 330, 440])])
         performance = dict(timestamps=[0, .5, 1., 2.], frequencies=[220, 0, 330, 440])
         result = refine_results(ref, performance)
         self.assertEqual(result['overall']['accuracy'], 1.)
         self.assertAlmostEqual(result['phrases'][0]['timing_offset'], 0.)
+
+    def test_smoothing_does_not_cross_breaths(self):
+        from preprocess_full import smooth_pitch
+        notes = np.r_[np.full(15, 220.), np.zeros(12), np.full(16, 440.)]
+        np.testing.assert_allclose(smooth_pitch(notes, (notes>0).astype(float)), notes)

@@ -101,6 +101,14 @@ def _steady_match(k, r, k_flux, r_flux):
         sections = np.array_split(np.arange(n), min(6, max(1, n // (4 * FPS))))
         for i in sections:
             match = np.einsum('ij,ij->', left[i], right[i]) / len(i)
+            # A cut can align the entire outro perfectly while the opening
+            # matches a different verse. Look beyond the local tempo window
+            # only when a section disagrees with the proposed offset.
+            if match < .3 and len(i) >= 3 * FPS:
+                other = sum(correlate(a, b, mode="valid", method="fft")
+                            for a, b in zip(k.T, right[i].T)) / len(i)
+                if other.max() > .65 and abs(other.argmax() - (i[0] + max(0, -lag))) > FPS:
+                    raise ValueError("Different edits detected. Choose recordings with the same arrangement.")
             for delta in range(-FPS, FPS + 1, 5):
                 if not delta:
                     continue

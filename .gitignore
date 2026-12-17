@@ -42,3 +42,13 @@ karaoke-key-free.pem
 karaoke-simple-key.pem
 setup-https.sh
 update-aws.sh
+
+# Generated assets and local state
+.pitch-data/
+*.db-*
+*.log
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+sessions/
+**/__pycache__/

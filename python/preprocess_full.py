@@ -197,13 +197,17 @@ def smooth_pitch(f0, confidence, window_size=5):
     if np.sum(voiced) < window_size:
         return f0_smooth
 
-    # Apply median filter to remove octave errors
-    f0_smooth[voiced] = median_filter(f0[voiced], size=window_size)
-
-    # Light smoothing with Savitzky-Golay filter
-    if np.sum(voiced) > 11:
-        from scipy.signal import savgol_filter
-        f0_smooth[voiced] = savgol_filter(f0[voiced], window_length=11, polyorder=3)
+    # Filter each continuous note run independently. Joining all voiced
+    # frames makes the next phrase bend the pitch before a breath.
+    from scipy.signal import savgol_filter
+    edges = np.flatnonzero(np.diff(np.r_[False, voiced, False]))
+    for start, stop in edges.reshape(-1, 2):
+        if stop-start < window_size:
+            continue
+        run = median_filter(f0[start:stop], size=window_size)
+        if len(run) >= 11:
+            run = savgol_filter(run, window_length=11, polyorder=3)
+        f0_smooth[start:stop] = np.clip(run, 50, 1000)
 
     return f0_smooth
 
@@ -503,6 +507,10 @@ def build_reference_json(
 
         # Alignment mapping
         'warp_T': warp,
+        'studio_pitch': [
+            {'t': float(t), 'f0': float(hz), 'conf': float(conf)}
+            for t, hz, conf in zip(times_ref, f0_ref, conf_ref) if hz > 0
+        ],
 
         # Warped reference pitch on karaoke timeline
         'f0_ref_on_k': [
@@ -539,6 +547,7 @@ def main():
     parser.add_argument('--device', default='auto', choices=['auto', 'mps', 'cuda', 'cpu'])
     parser.add_argument('--skip-separation', action='store_true', help='Skip vocal separation (use existing)')
 
+    parser.add_argument('--anchors', type=json.loads, help='Two matched video and studio times')
     args = parser.parse_args()
 
     # Create output directory
@@ -568,7 +577,8 @@ def main():
     karaoke_audio_path = os.path.join(args.output_dir, 'karaoke_audio.wav')
 
     print("Progress 5%")
-    extract_audio_from_video(args.karaoke_video, karaoke_audio_path, sr=sr)
+    if os.path.abspath(args.karaoke_video) != os.path.abspath(karaoke_audio_path):
+        extract_audio_from_video(args.karaoke_video, karaoke_audio_path, sr=sr)
 
     # Load karaoke audio
     karaoke_audio, _ = librosa.load(karaoke_audio_path, sr=sr, mono=True)
@@ -578,12 +588,17 @@ def main():
     accompaniment_path = os.path.join(args.output_dir, 'accompaniment.wav')
 
     print("Progress 10%")
+    marker = os.path.join(args.output_dir, 'stems.ready')
     if not args.skip_separation:
+        if os.path.exists(marker):
+            os.unlink(marker)
         vocals_path, accompaniment_path = separate_vocals(
             args.original_audio,
             args.output_dir,
             device=device
         )
+        with open(marker, 'w') as ready:
+            ready.write('htdemucs_ft')
     else:
         print(f"✅ Using existing vocals: {vocals_path}")
 
@@ -592,9 +607,21 @@ def main():
     accompaniment_ref, _ = librosa.load(accompaniment_path, sr=sr, mono=True)
 
     print("Progress 60%")
-    warp = align(features(karaoke_audio, sr), features(accompaniment_ref, sr),
-                 len(karaoke_audio) / sr)
-    print(f"Matched {warp['coverage']:.0%} of the shorter track")
+    duration = len(karaoke_audio) / sr
+    if args.anchors:
+        first, last = args.anchors
+        distance = last['video'] - first['video']
+        if distance < 2 or last['video'] > duration + .1 or last['studio'] > len(vocals_ref) / sr + .1:
+            raise ValueError("Choose two beats inside both tracks.")
+        a = (last['studio'] - first['studio']) / distance
+        if not .75 <= a <= 1.25:
+            raise ValueError("Select matching beats with similar tempos.")
+        b = first['studio'] - a * first['video']
+        warp = dict(method='manual-v1', points=args.anchors, tk=[0, duration], tref=[b, a*duration+b],
+                    segments=[dict(tk_start=0, tk_end=duration, a=a, b=b, quality=0)], quality=0)
+    else:
+        warp = align(features(karaoke_audio, sr), features(accompaniment_ref, sr), duration)
+        print(f"Matched {warp['coverage']:.0%} of the shorter track")
     if warp.get('semitones'):
         guide = librosa.effects.pitch_shift(vocals_ref, sr=sr, n_steps=warp['semitones'])
         sf.write(os.path.join(args.output_dir, 'guide.wav'), guide, sr)
